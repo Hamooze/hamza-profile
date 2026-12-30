@@ -1,5 +1,5 @@
 {
   "framework": "nextjs",
-  "regions": ["iad1"],
+  "regions": ["bom1"],
   "installCommand": "npm ci"
 }

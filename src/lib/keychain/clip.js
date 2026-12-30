@@ -4,7 +4,7 @@
 //  12  u32 total file size
 //  16  per frame: u32 JPEG length, u16 milliseconds to show it, u16 zero
 //  ..  the JPEGs, back to back. All numbers are little endian.
-export const MAX_CLIP = 3 * 1024 * 1024;
+export const MAX_CLIP = 2 * 1024 * 1024;   // three of these fit on the keychain at once
 export const MAX_FRAMES = 1200;
 
 export function readClip(buf) {

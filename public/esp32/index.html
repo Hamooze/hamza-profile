@@ -4,55 +4,104 @@
 <meta charset="utf-8">
 <base href="/esp32/">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Keychain</title>
-<meta name="description" content="Put a GIF, photo or video on your keychain screen.">
-<meta name="theme-color" content="#d6e4e8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0f2127" media="(prefers-color-scheme: dark)">
+<title>keychain.exe</title>
+<meta name="description" content="Put GIFs, photos, words and doodles on your keychain screen.">
+<meta name="theme-color" content="#ff5fc4">
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="icon.svg">
 <link rel="apple-touch-icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<header class="top">
+  <span class="appname">keychain.exe</span>
+  <div class="ticker" aria-hidden="true"><span id="ticker"></span></div>
+  <button id="quit" class="quit" hidden>Quit</button>
+</header>
 <main>
   <section class="stage" aria-label="Your keychain">
-    <svg class="chain" viewBox="0 0 60 92" aria-hidden="true">
-      <g class="beads"><circle cx="30" cy="4" r="4.4"/><circle cx="30" cy="16" r="4.4"/><circle cx="30" cy="28" r="4.4"/><circle cx="30" cy="40" r="4.4"/></g>
-      <circle class="ring" cx="30" cy="66" r="19"/>
+    <svg class="chain" viewBox="0 0 60 104" aria-hidden="true">
+      <circle cx="30" cy="3" r="6" fill="#ffd23f"/><circle cx="30" cy="14" r="6" fill="#2fe0ff"/>
+      <g stroke="#1d1140" stroke-width="1.5" fill="#fff"><rect x="21.5" y="20" width="17" height="15" rx="3"/><rect x="21.5" y="35" width="17" height="15" rx="3"/><rect x="21.5" y="50" width="17" height="15" rx="3"/></g>
+      <g fill="#1d1140" font-family="ui-monospace,Menlo,monospace" font-weight="800" font-size="12" text-anchor="middle"><text x="30" y="31.7">K</text><text x="30" y="46.7">E</text><text x="30" y="61.7">Y</text></g>
+      <circle cx="30" cy="71" r="6" fill="#b8ff2e"/><circle class="ring" cx="30" cy="87" r="13"/>
     </svg>
     <div class="case" id="case">
-      <span class="lug" aria-hidden="true"></span>
       <canvas id="screen" width="240" height="240" role="img" aria-label="Preview of the keychain screen" tabindex="0"></canvas>
+    </div>
+    <p class="led" id="led" hidden></p>
+  </section>
+
+  <section class="win status" id="status" role="status" aria-live="polite"></section>
+
+  <section class="win" id="connect" hidden>
+    <h2 class="bar">connect.exe</h2>
+    <div class="body">
+      <p>Press the button on your keychain <b>3 times</b>, then point your phone’s camera at the code on its screen.</p>
+      <button class="button" id="tryIt">Look around first</button>
     </div>
   </section>
 
-  <p class="status" id="status" role="status" aria-live="polite"></p>
-
-  <section class="panel" id="home">
-    <label class="button main" for="file" id="pick">Add a GIF, photo or video</label>
-    <input type="file" id="file" class="hidden" accept="image/*,video/*,.gif">
-  </section>
-
-  <section class="panel" id="edit" hidden>
-    <p class="hint" id="editHint">Drag the picture to move it.</p>
-    <div class="row"><label for="zoom">Zoom</label><input type="range" id="zoom" min="1" max="4" step="0.01" value="1"></div>
-    <div class="row" id="startRow" hidden><label for="start">Start at</label><input type="range" id="start" min="0" step="0.1" value="0"><output id="startOut" for="start"></output></div>
-    <div class="row"><label for="fit">Show the whole picture</label><input type="checkbox" id="fit" class="switch"></div>
-    <button class="button main" id="send">Put it on my keychain</button>
-    <button class="button quiet" id="cancel">Cancel</button>
-  </section>
-
-  <section class="panel" id="connect" hidden>
-    <h1>Connect your keychain</h1>
-    <p>Press the small button on it, then point your phone’s camera at the code on its screen.</p>
-    <button class="button quiet" id="tryIt">Try the editor first</button>
-  </section>
-
-  <section id="library" hidden>
-    <h2>Your clips</h2>
+  <section class="win" id="library" hidden>
+    <h2 class="bar">my_clips/</h2>
     <ul id="clips"></ul>
+    <button class="more" id="more" hidden></button>
+    <p class="hint foot">Star one clip to keep it a double press away, even with no Wi-Fi.</p>
   </section>
+
+  <section class="win" id="maker" hidden>
+    <div class="tabs" role="tablist" aria-label="Make something">
+      <button role="tab" id="tab-ready" aria-controls="ready">ready</button>
+      <button role="tab" id="tab-text" aria-controls="text">text</button>
+      <button role="tab" id="tab-draw" aria-controls="draw">draw</button>
+      <button role="tab" id="tab-upload" aria-controls="upload">upload</button>
+    </div>
+
+    <div class="body" role="tabpanel" id="ready" aria-labelledby="tab-ready">
+      <div class="chips" id="groups" role="group" aria-label="Kinds"></div>
+      <ul class="shop" id="shop"></ul>
+      <div class="field" id="paletteRow" hidden><span class="label" id="paletteLabel">Colors</span><div class="chips" id="palettes" role="group" aria-labelledby="paletteLabel"></div></div>
+    </div>
+
+    <div class="body" role="tabpanel" id="text" aria-labelledby="tab-text">
+      <div class="field"><label class="label" for="words">Your words</label><textarea id="words" rows="2" maxlength="140" autocomplete="off" placeholder="hello world"></textarea></div>
+      <div class="field"><span class="label" id="fontLabel">Letters</span><div class="chips" id="fonts" role="group" aria-labelledby="fontLabel"></div></div>
+      <div class="field"><span class="label" id="moveLabel">Movement</span><div class="chips" id="moves" role="group" aria-labelledby="moveLabel"></div></div>
+      <div class="field" id="speedRow"><label class="label" for="speed">Speed</label><input type="range" id="speed" min="1" max="5" step="1" value="3"></div>
+      <div class="field"><span class="label" id="inkLabel">Letter color</span><div class="chips" id="inks" role="group" aria-labelledby="inkLabel"></div></div>
+      <div class="field"><span class="label" id="backLabel">Background</span><div class="chips" id="backs" role="group" aria-labelledby="backLabel"></div></div>
+    </div>
+
+    <div class="body" role="tabpanel" id="draw" aria-labelledby="tab-draw">
+      <p class="hint">Draw on the screen above with your finger.</p>
+      <div class="field"><span class="label" id="toolLabel">Tool</span><div class="chips" id="tools" role="group" aria-labelledby="toolLabel"></div></div>
+      <div class="field" id="stampRow" hidden><span class="label" id="stampLabel">Stamp</span><div class="chips" id="stamps" role="group" aria-labelledby="stampLabel"></div></div>
+      <div class="field"><span class="label" id="penLabel">Color</span><div class="chips" id="pens" role="group" aria-labelledby="penLabel"></div></div>
+      <div class="field"><label class="label" for="size">Size</label><input type="range" id="size" min="3" max="40" step="1" value="10"></div>
+      <div class="field"><label class="label" for="wiggle">Wiggle</label><input type="checkbox" id="wiggle" class="switch" checked></div>
+      <div class="pair"><button class="button" id="undo">Undo</button><button class="button" id="wipe">Clear</button></div>
+    </div>
+
+    <div class="body" role="tabpanel" id="upload" aria-labelledby="tab-upload">
+      <label class="button lime" for="file" id="pick">Choose a GIF, photo or video</label>
+      <input type="file" id="file" class="hidden" accept="image/*,video/*,.gif">
+      <div id="frameIt" hidden>
+        <p class="hint">Drag the picture above to move it.</p>
+        <div class="field"><label class="label" for="zoom">Zoom</label><input type="range" id="zoom" min="1" max="4" step="0.01" value="1"></div>
+        <div class="field" id="startRow" hidden><label class="label" for="start">Start at</label><input type="range" id="start" min="0" step="0.1" value="0"><output id="startOut" for="start"></output></div>
+        <div class="field"><label class="label" for="fit">Show the whole picture</label><input type="checkbox" id="fit" class="switch"></div>
+        <button class="button" id="scribble">Draw on it</button>
+      </div>
+    </div>
+  </section>
+
+  <footer class="blinkies" aria-hidden="true"><span>made with<br>while(true)</span><span>best viewed at<br>240 × 240</span><span>100% certified<br>tacky ★</span></footer>
 </main>
+
+<div class="sendbar" id="sendbar" hidden>
+  <button class="button lime" id="send">Put it on my keychain</button>
+  <button class="button" id="cancel" aria-label="Cancel">✕</button>
+</div>
 <script type="module" src="app.js"></script>
 </body>
 </html>

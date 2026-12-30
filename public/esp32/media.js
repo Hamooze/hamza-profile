@@ -1,7 +1,7 @@
 // Turns whatever the person picked into small frames, then into a clip the keychain can play.
 import { openGif } from './gif.js';
 
-export const MAX_CLIP = 3 * 1024 * 1024;
+export const MAX_CLIP = 2 * 1024 * 1024;
 export const MAX_SECONDS = 15;
 const VIDEO_FPS = 15, MAX_FRAMES = 300;
 
@@ -85,7 +85,7 @@ const jpeg = (canvas, q) => new Promise((r) => canvas.toBlob(async (b) => r(new 
 export async function makeClip(media, screen, crop, onProgress = () => {}) {
   const c = canvasOf(screen.w, screen.h), ctx = c.getContext('2d', { alpha: false });
   // Best quality first. If it does not fit, drop to every second or third frame before going blurry.
-  const tries = [[0.82, 1], [0.7, 1], [0.7, 2], [0.55, 2], [0.5, 3], [0.35, 4]];
+  const tries = [[media.kind === 'art' ? 0.9 : 0.82, 1], [0.7, 1], [0.7, 2], [0.55, 2], [0.5, 3], [0.35, 4]];
   for (const [q, every] of tries) {
     const parts = [], times = [];
     let size = 16, over = false;

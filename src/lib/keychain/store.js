@@ -1,19 +1,24 @@
 // Two places to keep clips: a folder (any server) or Vercel Blob (when its token is set).
+//   get(key)             { body, tag }, or null. The tag is different after every change.
+//   put(key, body)       stores it, whatever was there
+//   put(key, body, tag)  only if it still has that tag (null: only if there is nothing yet). False if it does not.
 import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export function diskStore(root) {
   const at = (key) => join(root, key);
   return {
     async get(key) {
-      try { return await readFile(at(key)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+      try { const body = await readFile(at(key)); return { body, tag: createHash('sha256').update(body).digest('hex') }; } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
     },
-    async put(key, body) {
+    async put(key, body, tag) {
+      if (tag !== undefined && ((await this.get(key))?.tag ?? null) !== tag) return false;   // enough for the one server that uses a folder
       await mkdir(dirname(at(key)), { recursive: true });
       const tmp = `${at(key)}.${randomUUID()}.tmp`;
       await writeFile(tmp, body);
       await rename(tmp, at(key));
+      return true;
     },
     async del(key) { await rm(at(key), { force: true }); },
   };
@@ -25,12 +30,20 @@ export function blobStore(token) {
   return {
     async get(key) {
       const r = await (await sdk).get(key, { access: 'private', useCache: false, token });
-      return r?.stream ? Buffer.from(await new Response(r.stream).arrayBuffer()) : null;
+      return r?.stream ? { body: Buffer.from(await new Response(r.stream).arrayBuffer()), tag: r.blob.etag.replace(/^W\//, '') } : null;
     },
-    async put(key, body) {
-      await (await sdk).put(key, body, {
-        access: 'private', allowOverwrite: true, addRandomSuffix: false, contentType: 'application/octet-stream', token,
-      });
+    async put(key, body, tag) {
+      const { put, BlobPreconditionFailedError } = await sdk;
+      try {
+        await put(key, body, {
+          access: 'private', allowOverwrite: tag !== null, ...(tag && { ifMatch: tag }), addRandomSuffix: false, contentType: 'application/octet-stream', token,
+        });
+        return true;
+      } catch (e) {
+        if (tag === undefined) throw e;
+        if (e instanceof BlobPreconditionFailedError || ((await this.get(key))?.tag ?? null) !== tag) return false;
+        throw e;
+      }
     },
     async del(key) { await (await sdk).del(key, { token }); },
   };

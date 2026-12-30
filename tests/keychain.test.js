@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createApp } from '../src/lib/keychain/app.js';
 import { crc32, readClip } from '../src/lib/keychain/clip.js';
-import { memoryCache } from '../src/lib/keychain/store.js';
+import { diskStore, memoryCache } from '../src/lib/keychain/store.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-function memory() { const m = new Map(); return { m, get: async (k) => m.get(k) ?? null, put: async (k, v) => void m.set(k, Buffer.from(v)), del: async (k) => void m.delete(k) }; }
+function memory() { const m = new Map(); const tag = (k) => (m.has(k) ? createHash('sha256').update(m.get(k)).digest('hex') : null);
+  return { m, get: async (k) => (m.has(k) ? { body: m.get(k), tag: tag(k) } : null), put: async (k, v, was) => { if (was !== undefined && was !== tag(k)) return false; m.set(k, Buffer.from(v)); return true; }, del: async (k) => void m.delete(k) }; }
 function clip(w = 240, h = 240, frames = 3, fill = 1) {
   const jpg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(500, fill), Buffer.from([0xff, 0xd9])]);
   const head = Buffer.alloc(16 + frames * 8);
@@ -16,8 +21,8 @@ function clip(w = 240, h = 240, frames = 3, fill = 1) {
 const KEY = 'aabbccddeeff.' + '0123456789abcdef'.repeat(2), BAD = 'aabbccddeeff.' + 'f'.repeat(32);
 function setup() {
   const clock = { t: 1e12 }, cache = memoryCache(), store = memory(), app = createApp(store, { now: () => clock.t, cache });
-  const call = (method, path, { body, key = KEY, headers = {} } = {}) =>
-    app(new Request('http://x' + path, { method, body, headers: { ...(key && { authorization: `Bearer ${key}` }), ...headers } }));
+  const call = (method, path, { body, key = KEY, headers = {}, slow } = {}) =>
+    app(new Request('http://x' + path, { method, body, ...(slow && { duplex: 'half' }), headers: { ...(key && { authorization: `Bearer ${key}` }), ...headers } }));
   const sync = (extra = {}) => call('POST', '/api/sync', { body: JSON.stringify({ w: 240, h: 240, round: true, ...extra }) });
   const upload = async (fill) => (await (await call('POST', '/api/upload', { body: clip(240, 240, 3, fill) })).json()).current;
   return { store, cache, clock, call, sync, upload };
@@ -182,7 +187,7 @@ test('the keychain hears about a clip, and can download it, before storage has f
 test('when saving fails, the keychain is sent back to what it had', async () => {
   const { store, cache, call, sync, upload } = setup(); await sync(); const first = await upload(1), put = store.put, err = console.error; console.error = () => {};
   for (const broken of ['.kcl', 'library.json']) {
-    let left = 1; store.put = async (k, v) => { if (k.endsWith(broken) && left-- > 0) throw new Error('storage down'); return put(k, v); };
+    let left = 1; store.put = async (k, ...x) => { if (k.endsWith(broken) && left-- > 0) throw new Error('storage down'); return put(k, ...x); };
     assert.equal((await call('POST', '/api/upload', { body: clip(240, 240, 3, 9) })).status, 500);
     assert.equal((await (await sync()).json()).play, first);
     const kept = JSON.parse(store.m.get('devices/aabbccddeeff/library.json')); assert.equal(kept.current, first); assert.equal(kept.clips.length, 1);
@@ -216,4 +221,88 @@ test('two servers: one that slept through a change catches up, even when the cac
   const one = server(), two = server(); assert.equal((await one('GET', '/api/state')).current, b);
   await two('POST', '/api/select?id=' + a); forget = true;
   assert.equal((await one('GET', '/api/state')).current, a); assert.equal((await one('POST', '/api/favorite?id=' + b)).current, a);
+});
+
+// Storage that takes a moment to answer, like the real one.
+function slowly(store, ms = 5) { const { get, put } = store, wait = () => new Promise((r) => setTimeout(r, ms)); store.get = async (k) => { const v = await get(k); await wait(); return v; }; store.put = async (...a) => { await wait(); return put(...a); }; }
+
+test('changes made at the same moment are all kept', async () => {
+  const { store, cache, call, sync, upload } = setup(); await sync(); const a = await upload(1); slowly(store);
+  const { get } = cache; cache.get = async (k) => { const v = await get(k); if (k.endsWith('device.json')) await new Promise((r) => setTimeout(r, 15)); return v; };   // answers do not come back in the order they were asked for
+  const [b, c] = await Promise.all([upload(2), upload(3), call('POST', '/api/favorite?id=' + a)]);
+  const s = await (await call('GET', '/api/state')).json(), saved = JSON.parse(store.m.get('devices/aabbccddeeff/library.json'));
+  assert.deepEqual(s.clips.map((x) => x.id).sort(), [a, b, c].sort()); assert.equal(s.favorite, a);
+  assert.deepEqual(saved.clips, s.clips); assert.equal(saved.favorite, a);
+});
+
+test('of two quick choices the last one wins, even if a slow upload is still arriving', async () => {
+  const { store, call, sync, upload } = setup(); await sync(); const a = await upload(1), b = await upload(2); slowly(store);
+  await Promise.all([call('POST', '/api/select?id=' + b), call('POST', '/api/select?id=' + a)]);
+  assert.equal((await (await sync()).json()).play, a);
+  let finish; const c = clip(240, 240, 3, 7), body = new ReadableStream({ async start(out) { out.enqueue(c.subarray(0, 900)); await new Promise((r) => (finish = r)); out.enqueue(c.subarray(900)); out.close(); } });
+  const sending = call('POST', '/api/upload', { body, slow: true }); await new Promise((r) => setTimeout(r, 30));
+  await call('POST', '/api/favorite?id=' + b); await call('DELETE', '/api/clip?id=' + a); finish();
+  const s = await (await sending).json();
+  assert.equal(s.favorite, b, 'the star given during the upload is kept'); assert.ok(!s.clips.some((x) => x.id === a), 'and the deleted clip stays deleted'); assert.equal(s.clips.length, 2);
+});
+
+test('every answer to the page carries a number that only goes up', async () => {
+  const { call, sync, upload } = setup(); await sync(); const a = await upload(1); let last = (await (await call('GET', '/api/state')).json()).v; assert.ok(last > 0);
+  for (const p of ['favorite', 'select', 'favorite']) { const { v } = await (await call('POST', `/api/${p}?id=${a}`)).json(); assert.ok(v > last); last = v; }
+});
+
+test('after a reset the keychain takes a new key, and the old code stops working', async () => {
+  const { call, sync, store } = setup(); await sync({ playing: 'a'.repeat(16) }); const next = '9'.repeat(32), NEW = 'aabbccddeeff.' + next;
+  assert.equal((await call('POST', '/api/key', { key: BAD, body: JSON.stringify({ key: next }) })).status, 403);
+  for (const body of ['', '{}', '{"key":"short"}', '{"key":5}']) assert.equal((await call('POST', '/api/key', { body })).status, 400);
+  assert.equal((await call('GET', '/api/state')).status, 200, 'a refused change leaves the old one working');
+  assert.equal((await call('POST', '/api/key', { body: JSON.stringify({ key: next }) })).status, 200);
+  assert.equal((await sync()).status, 403); assert.equal((await call('GET', '/api/state')).status, 403);
+  const s = await call('GET', '/api/state', { key: NEW }); assert.equal(s.status, 200); assert.equal((await s.json()).playing, null);
+  assert.equal((await call('POST', '/api/sync', { key: NEW, body: '{}' })).status, 200);
+  assert.ok(!store.m.get('devices/aabbccddeeff/device.json').toString().includes(next), 'only its fingerprint is stored');
+});
+
+// Vercel runs several copies of the server at busy times. They share the storage and the cache, but not their memory.
+function several(count, store, cache, clock) {
+  const apps = Array.from({ length: count }, () => createApp(store, { now: () => clock.t, cache })); let n = 0;
+  return (method, path, body) => apps[n++ % count](new Request('http://x' + path, { method, body, headers: { authorization: `Bearer ${KEY}` } }));
+}
+test('changes that reach different servers at the same moment are all kept', async () => {
+  for (let round = 0; round < 6; round++) {
+    const { store, cache, clock, sync, upload } = setup(); await sync(); const a = await upload(1), old = await upload(2);
+    const { get, put } = store, wait = () => new Promise((r) => setTimeout(r, Math.random() * 12)); store.get = async (k) => { await wait(); const v = await get(k); await wait(); return v; }; store.put = async (...x) => { await wait(); const v = await put(...x); await wait(); return v; };
+    const call = several(3, store, cache, clock);
+    const answers = await Promise.all([call('POST', '/api/upload?name=x', clip(240, 240, 3, 10)), call('POST', '/api/upload?name=y', clip(240, 240, 3, 11)), call('POST', '/api/favorite?id=' + a), call('DELETE', '/api/clip?id=' + old), call('POST', '/api/upload?name=z', clip(240, 240, 3, 12))]);
+    assert.deepEqual(answers.map((r) => r.status), [200, 200, 200, 200, 200]);
+    const saved = JSON.parse(store.m.get('devices/aabbccddeeff/library.json')); assert.deepEqual(saved.clips.map((c) => c.name).sort(), ['Untitled', 'x', 'y', 'z'], `round ${round}`); assert.equal(saved.favorite, a);
+    for (const c of saved.clips) assert.ok(store.m.has(`devices/aabbccddeeff/clips/${c.id}.kcl`), 'every clip in the list has its file');
+    for (let i = 0; i < 3; i++) { const s = await (await call('GET', '/api/state')).json(); assert.equal(s.clips.length, 4); assert.equal(s.favorite, a); assert.equal(s.current, saved.current, 'every server says the same'); }
+  }
+});
+test('of two quick taps that reach different servers, the later one wins', async () => {
+  for (let round = 0; round < 12; round++) {
+    const { store, cache, clock, sync, upload } = setup(); await sync(); const a = await upload(1), b = await upload(2);
+    const { put } = store; store.put = async (...x) => { await new Promise((r) => setTimeout(r, Math.random() * 10)); return put(...x); };
+    const call = several(2, store, cache, clock); await Promise.all([call('POST', `/api/select?id=${b}&at=1000`), call('POST', `/api/select?id=${a}&at=1200`)]);
+    assert.equal((await (await sync()).json()).play, a, `round ${round}`); assert.equal((await (await call('POST', `/api/select?id=${b}&at=1300`)).json()).current, b, 'and the next tap still counts');
+  }
+});
+test('a save whose answer got lost is not done twice', async () => {
+  const { store, call, sync, upload } = setup(); await sync(); const a = await upload(1), { put } = store; let lose = 1;
+  store.put = async (...x) => { const ok = await put(...x); return lose-- > 0 ? false : ok; };   // stored, but it looks as if someone else was quicker
+  const s = await (await call('POST', '/api/favorite?id=' + a)).json(); assert.equal(s.favorite, a, 'the star is not taken off again');
+});
+test('a change that turns out to be impossible leaves nothing behind', async () => {
+  const { store, cache, clock, sync, upload } = setup(); await sync(); const a = await upload(1), b = await upload(2), call = several(2, store, cache, clock), { put } = store; let first = true;
+  store.put = async (...x) => { if (first && x[0].endsWith('library.json')) { first = false; assert.equal((await call('DELETE', '/api/clip?id=' + a)).status, 200); } return put(...x); };
+  assert.equal((await call('POST', '/api/select?id=' + a)).status, 404, 'deleted by the other server just before');
+  for (let i = 0; i < 2; i++) { const s = await (await call('GET', '/api/state')).json(); assert.equal(s.current, b); assert.deepEqual(s.clips.map((c) => c.id), [b]); }
+});
+test('the folder store only replaces what it was told to expect', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'keychain-test-')), s = diskStore(dir), b = (t) => Buffer.from(t);
+  try {
+    assert.equal(await s.get('x/y'), null); assert.equal(await s.put('x/y', b('1'), 'nope'), false); assert.equal(await s.put('x/y', b('1'), null), true); assert.equal(await s.put('x/y', b('2'), null), false);
+    const { tag } = await s.get('x/y'); assert.equal(await s.put('x/y', b('2'), tag), true); assert.equal(await s.put('x/y', b('3'), tag), false); assert.equal((await s.get('x/y')).body.toString(), '2'); assert.equal(await s.put('x/y', b('4')), true);
+  } finally { await rm(dir, { recursive: true }); }
 });

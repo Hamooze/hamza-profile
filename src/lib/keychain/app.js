@@ -1,5 +1,5 @@
 // The whole server: one function from Request to Response, so it runs on Vercel or plain Node.
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readClip, crc32, MAX_CLIP } from './clip.js';
 import { memoryCache } from './store.js';
 
@@ -13,6 +13,7 @@ const fail = (status, error) => json({ error }, status);
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const same = (a, b) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const GONE = 'That clip is gone.';
+const EMPTY = { clips: [], current: null, favorite: null, rev: 0, v: 0 };   // a library with nothing in it yet
 
 // allow(id) decides which keychains may use this website at all, so strangers cannot fill up its storage.
 // The store is slow, limited and permanent. The cache is quick and may forget anything at any time.
@@ -34,12 +35,12 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
     return v && structuredClone(v);
   }
   const announce = (key, v) => { latest(key, structuredClone(v)); return cache.set(key, v); };
-  const stored = async (key) => { const b = await store.get(key); return b ? JSON.parse(b.toString()) : null; };
-  async function read(key, fresh = false) {
-    if (fresh) return latest(key, ...(await Promise.all([stored(key), cache.get(key)])));   // a change is in the cache a moment before it is stored
+  const pack = (v) => Buffer.from(JSON.stringify(v));
+  const stored = async (key) => { const f = await store.get(key); return f && { value: JSON.parse(f.body.toString()), tag: f.tag }; };
+  async function read(key) {
     const hit = await cache.get(key);
     if (hit) return latest(key, hit);
-    const v = await stored(key);
+    const v = (await stored(key))?.value;
     // Someone may have saved a newer one while we were reading. The time limit covers the last sliver of that.
     const newer = await cache.get(key);
     if (newer) return latest(key, v, newer);
@@ -55,18 +56,10 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
     return buf;
   }
   async function readClipFile(key) {
-    const buf = recent.get(key) ?? (await store.get(key));
+    const buf = recent.get(key) ?? (await store.get(key))?.body;
     return buf && remember(key, buf);
   }
-  async function write(key, v) { await store.put(key, Buffer.from(JSON.stringify(v))); await announce(key, v); }
-  // Saves of the same file wait for each other, so an older one can never land last.
-  const saving = new Map();
-  function save(key, v) {
-    const job = (saving.get(key) ?? Promise.resolve()).catch(() => {}).then(() => store.put(key, Buffer.from(JSON.stringify(v))));
-    const done = () => { if (saving.get(key) === job) saving.delete(key); };
-    saving.set(key, job); job.then(done, done);
-    return job;
-  }
+  async function write(key, v) { await store.put(key, pack(v)); await announce(key, v); }
 
   // What should be playing. The keychain can switch by itself while offline (d.dev.pick). That counts until
   // someone chooses on the website, which raises the library's number.
@@ -76,47 +69,98 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
   };
   const view = (d) => ({
     screen: d.dev.screen, seen: d.dev.seen, playing: d.dev.playing, have: d.dev.have ?? [],
-    current: current(d), favorite: d.lib.favorite, clips: d.lib.clips,
+    current: current(d), favorite: d.lib.favorite, clips: d.lib.clips, v: d.lib.v ?? 0,
   });
 
   // Every request carries the keychain's id and its secret key (from the QR code on its screen).
-  // Changes to the library start from the newest copy there is, so no change is lost.
-  async function auth(req, { create = false, fresh = false } = {}) {
+  async function auth(req, { create = false } = {}) {
     const [, id, key] = /^Bearer ([a-f0-9]{12})\.([a-f0-9]{32})$/.exec(req.headers.get('authorization') ?? '') ?? [];
     if (!id) return { error: fail(401, 'Scan the code on your keychain to connect it.') };
     if (!allow(id)) return { error: fail(403, 'This keychain is not set up on this website.') };
-    const [dev, lib] = await Promise.all([read(deviceKey(id)), read(libraryKey(id), fresh)]);
+    const [dev, lib] = await Promise.all([read(deviceKey(id)), read(libraryKey(id))]);
     if (dev && !same(dev.key, sha(key))) return { error: fail(403, 'That code does not match this keychain.') };
     if (!dev && !create) return { error: fail(404, 'This keychain has not been online yet. Turn on your hotspot, then try again.') };
     return {
       id,
       d: {
         dev: dev ?? { key: sha(key), playing: null, seen: 0, screen: null },
-        lib: { clips: [], current: null, favorite: null, rev: 0, ...lib },
+        lib: { ...EMPTY, ...lib },
       },
     };
   }
 
-  // The website's side of a change: read, change, tell the keychain, and save. Storage takes a second or more, so the
-  // keychain hears first and can start its download meanwhile. If saving fails, everything is put back.
-  const change = (edit) => async (req, url) => {
-    const { id, d, error } = await auth(req, { fresh: true });
-    if (error) return error;
-    const key = libraryKey(id), before = structuredClone(d.lib), files = [];
-    const refused = await edit({ id, d, lib: d.lib, req, url, clip: url.searchParams.get('id'), also: (job) => files.push(job) });
-    if (refused) return refused;
-    d.lib.v = (before.v ?? 0) + 1;
-    await Promise.all([announce(key, d.lib), cache.set(pageKey(id), now(), 120)]);
-    const saved = save(key, d.lib);
-    const failed = (await Promise.allSettled([saved, ...files.map((job) => job(saved))])).find((r) => r.status === 'rejected');
-    if (failed) {
-      const back = { ...before, v: d.lib.v + 1, rev: d.lib.rev + 1 };
-      await announce(key, back); await save(key, back).catch(() => {});
-      throw failed.reason;
+  // Changes to the same library take turns, so quick taps are handled in the order they came.
+  const turns = new Map();
+  function inTurn(who, run) {
+    const job = (turns.get(who) ?? Promise.resolve()).catch(() => {}).then(run);
+    const done = () => { if (turns.get(who) === job) turns.delete(who); };
+    turns.set(who, job); job.then(done, done);
+    return job;
+  }
+  // Turns only work inside one server, and at busy times there are several. So a change always starts from the stored
+  // library, and is only stored if that is still the same one. If another server was quicker, it starts again from what
+  // that one left. The keychain hears before it is stored, because storage takes a second or more.
+  async function commit(id, edit) {
+    const key = libraryKey(id), mark = randomUUID(); let old, lib, told = false;
+    const back = () => ({ ...old, v: lib.v + 1, rev: lib.rev + 1 });
+    for (let tries = 1; ; tries++) {
+      const [file, heard] = await Promise.all([stored(key), cache.get(key)]);
+      if (file && file.value.by === mark) { await announce(key, lib); return { old, lib }; }   // it was stored, only the answer got lost
+      const top = { ...EMPTY, ...latest(key, file?.value, heard) }, tried = lib;
+      old = { ...EMPTY, ...file?.value }; lib = structuredClone(old);
+      const no = edit(lib);
+      if (no) { if (told) { lib = { ...top, v: Math.max(top.v, tried.v) }; await announce(key, back()); } return { no }; }
+      lib.by = mark; lib.v = Math.max(old.v, top.v) + 1;
+      if (lib.rev !== old.rev) lib.rev = Math.max(old.rev, top.rev) + 1;
+      if (top.v <= old.v) { await announce(key, lib); told = true; }   // not while another server is in the middle of a change
+      const kept = await store.put(key, pack(lib), file?.tag ?? null).catch(async (e) => {
+        await store.put(key, pack(back()), file?.tag ?? null).catch(() => {}); await announce(key, back()); throw e;
+      });
+      if (kept) { await announce(key, lib); return { old, lib }; }
+      if (tries === 12) { await announce(key, back()); throw new Error('Too many changes at once.'); }
+      await new Promise((r) => setTimeout(r, Math.random() * 50 * tries));
     }
-    return json(view(d));
+  }
+  // The website's side of a change. edit() may run more than once, so it only touches the library it is given.
+  // meanwhile(job) is for a file that is stored alongside, after(run) for what has to wait until the change is safe.
+  const change = (edit) => async (req, url) => {
+    const who = req.headers.get('authorization') ?? '', files = new Set(); let then = [];
+    const r = await inTurn(who, async () => {
+      const a = await auth(req);
+      if (a.error) return { no: a.error };
+      const { id, d: { dev } } = a, clip = url.searchParams.get('id');
+      const meanwhile = (job) => { job.catch(() => {}); files.add(job); }, after = (run) => then.push(run);
+      const [made] = await Promise.all([
+        commit(id, (lib) => { then = []; return edit({ id, d: { dev, lib }, lib, url, clip, meanwhile, after }); }),
+        cache.set(pageKey(id), now(), 120),
+      ]);
+      return { id, dev, ...made };
+    });
+    if (r.no) return r.no;
+    try { await Promise.all(files); } catch (e) { await inTurn(who, () => undo(r)); throw e; }
+    await Promise.all(then.map((run) => run().catch((e) => console.error(e))));   // a leftover file does no harm
+    return json(view({ dev: r.dev, lib: r.lib }));
   };
+  // The clip itself could not be stored: takes it off the list again, and leaves alone what others changed since.
+  const undo = ({ id, old, lib: mine }) => commit(id, (lib) => {
+    const added = new Set(mine.clips.map((c) => c.id)); old.clips.forEach((c) => added.delete(c.id));
+    lib.clips = lib.clips.filter((c) => !added.has(c.id));
+    const kept = (clip, was) => (!added.has(clip) ? clip : lib.clips.some((c) => c.id === was) ? was : null);
+    lib.current = kept(lib.current, old.current); lib.favorite = kept(lib.favorite, old.favorite); lib.rev++;
+  });
   const play = (lib, clip) => { lib.current = clip; lib.rev++; };
+  const add = (buf, info, saving) => ({ id, d, lib, url, meanwhile }) => {
+    if (d.dev.screen && (info.w !== d.dev.screen.w || info.h !== d.dev.screen.h)) return fail(409, 'This clip was made for a different screen. Reload the page and try again.');
+    const clip = sha(buf).slice(0, 16);   // named by content, so the same clip is only ever stored once
+    const name = (url.searchParams.get('name') ?? '').replace(/[\x00-\x1f]/g, '').slice(0, 60) || 'Untitled';
+    if (!lib.clips.some((c) => c.id === clip)) {
+      if (lib.clips.length >= MAX_LIBRARY) return fail(409, `You can keep ${MAX_LIBRARY} clips. Delete one to add another.`);
+      remember(clipKey(id, clip), buf);
+      meanwhile(saving.job ??= store.put(clipKey(id, clip), buf));   // once, however many tries the list takes
+      lib.clips.unshift({ id: clip, name, size: buf.length, crc: crc32(buf), frames: info.frames, ms: info.ms, added: now() });
+    }
+    play(lib, clip);
+  };
 
   const routes = {
     // The keychain calls this every few seconds while it is on the hotspot.
@@ -149,6 +193,16 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       });
     },
 
+    // After a reset the keychain picks a new secret key, and the old code stops working everywhere.
+    'POST /api/key': async (req) => {
+      const { id, d, error } = await auth(req);
+      if (error) return error;
+      const { key } = await req.json().catch(() => ({}));
+      if (!/^[a-f0-9]{32}$/.test(key ?? '')) return fail(400, 'That is not a key.');
+      await write(deviceKey(id), { ...d.dev, key: sha(key), playing: null, have: [], pick: null, seen: now(), stored: now() });
+      return json({});
+    },
+
     'GET /api/state': async (req) => {
       const { id, d, error } = await auth(req);
       if (error) return error;
@@ -157,25 +211,23 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       return json(view(d));
     },
 
-    'POST /api/upload': change(async ({ id, d, lib, req, url, also }) => {
+    // The clip arrives in full first. That can take a phone many seconds, and nobody else should wait for it.
+    'POST /api/upload': async (req, url) => {
+      const { error } = await auth(req);
+      if (error) return error;
       if (Number(req.headers.get('content-length')) > MAX_CLIP) return fail(413, 'This clip is too big for the keychain.');
       const buf = Buffer.from(await req.arrayBuffer());
       let info;
       try { info = readClip(buf); } catch (e) { return fail(400, e.message); }
-      if (d.dev.screen && (info.w !== d.dev.screen.w || info.h !== d.dev.screen.h)) return fail(409, 'This clip was made for a different screen. Reload the page and try again.');
-      const clip = sha(buf).slice(0, 16);   // named by content, so the same clip is only ever stored once
-      const name = (url.searchParams.get('name') ?? '').replace(/[\x00-\x1f]/g, '').slice(0, 60) || 'Untitled';
-      if (!lib.clips.some((c) => c.id === clip)) {
-        if (lib.clips.length >= MAX_LIBRARY) return fail(409, `You can keep ${MAX_LIBRARY} clips. Delete one to add another.`);
-        remember(clipKey(id, clip), buf);
-        also(() => store.put(clipKey(id, clip), buf));
-        lib.clips.unshift({ id: clip, name, size: buf.length, crc: crc32(buf), frames: info.frames, ms: info.ms, added: now() });
-      }
-      play(lib, clip);
-    }),
+      return change(add(buf, info, {}))(req, url);
+    },
 
-    'POST /api/select': change(({ lib, clip }) => {
+    // Two quick taps can reach two servers in the wrong order, so the page says when each one was.
+    'POST /api/select': change(({ lib, url, clip }) => {
       if (!lib.clips.some((c) => c.id === clip)) return fail(404, GONE);
+      const at = Number(url.searchParams.get('at')) || 0, later = (lib.chosen ?? 0) - at;
+      if (at && later > 0 && later < 5000) return;
+      lib.chosen = at;
       play(lib, clip);
     }),
 
@@ -185,7 +237,7 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       lib.favorite = lib.favorite === clip ? null : clip;
     }),
 
-    'DELETE /api/clip': change(({ id, d, lib, clip, also }) => {
+    'DELETE /api/clip': change(({ id, d, lib, clip, after }) => {
       if (!lib.clips.some((c) => c.id === clip)) return fail(404, GONE);
       const playing = current(d) === clip;
       lib.clips = lib.clips.filter((c) => c.id !== clip);
@@ -193,7 +245,10 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       if (playing) play(lib, null);   // the keychain keeps playing its own copy
       else if (lib.current === clip) lib.current = null;
       recent.delete(clipKey(id, clip));
-      also((saved) => saved.then(() => store.del(clipKey(id, clip))));
+      after(async () => {   // unless it was sent again meanwhile
+        const [file, heard] = await Promise.all([stored(libraryKey(id)), cache.get(libraryKey(id))]);
+        if (!latest(libraryKey(id), file?.value, heard).clips.some((c) => c.id === clip)) await store.del(clipKey(id, clip));
+      });
     }),
 
     // Supports ranges, so a download cut off by the hotspot carries on where it stopped.

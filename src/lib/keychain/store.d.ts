@@ -1,6 +1,6 @@
 export type Store = {
-  get(key: string): Promise<Buffer | null>;
-  put(key: string, body: Buffer): Promise<void>;
+  get(key: string): Promise<{ body: Buffer; tag: string } | null>;
+  put(key: string, body: Buffer, tag?: string | null): Promise<boolean>;
   del(key: string): Promise<void>;
 };
 

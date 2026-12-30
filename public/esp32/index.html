@@ -37,7 +37,13 @@
   <section class="win" id="connect" hidden>
     <h2 class="bar">connect.exe</h2>
     <div class="body">
-      <p>Press the button on your keychain <b>3 times</b>, then point your phone’s camera at the code on its screen.</p>
+      <p>Hold <b>switch 2</b> on your keychain for 2 seconds. A code shows on its screen.</p>
+      <div class="finder" id="finder" hidden>
+        <video id="camera" playsinline muted aria-label="Camera"></video>
+        <p class="hint" id="finderNote" role="status"></p>
+      </div>
+      <button class="button lime" id="scan">Scan QR code</button>
+      <p class="hint" id="appHint">Or point your phone’s own camera app at it.</p>
       <button class="button" id="tryIt">Look around first</button>
     </div>
   </section>
@@ -46,7 +52,7 @@
     <h2 class="bar">my_clips/</h2>
     <ul id="clips"></ul>
     <button class="more" id="more" hidden></button>
-    <p class="hint foot">Star one clip to keep it a double press away, even with no Wi-Fi.</p>
+    <p class="hint foot">Star one clip, then press switch 2 twice to swap to it, even with no Wi-Fi.</p>
   </section>
 
   <section class="win" id="maker" hidden>

@@ -2,6 +2,7 @@ import { openMedia, makeClip, paint, readClip } from './media.js';
 import { GROUPS, PALETTES, READY, makeReady, paintReady } from './ready.js';
 import { BACKS, FONTS, INKS, MOVES, makeText } from './text.js';
 import { Drawing, PENS, STAMPS, TOOLS } from './draw.js';
+import { canScan, scan } from './scan.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('screen'), ctx = canvas.getContext('2d', { alpha: false });
@@ -9,7 +10,7 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const make = (tag, props = {}, ...kids) => { const el = Object.assign(document.createElement(tag), props); el.append(...kids); return el; };
 let screen = { w: 240, h: 240, round: false };
 let state = null, media = null, playing = null, crop = { zoom: 1, x: 0, y: 0, fit: false };
-let tab = 'ready', looking = false, busy = false;
+let tab = 'ready', looking = false, joining = false, busy = false;
 
 // ---- which keychain: the code on its screen opens this page with "#id.key"
 const CODE = /^#?([a-f0-9]{12}\.[a-f0-9]{32})$/;
@@ -70,13 +71,13 @@ function describe() {
   if (!c) return say(['ready'], 'Your keychain is connected. Pick something for it to play.');
   if (state.playing === c.id) return say(['play', c.name], 'On your keychain now.');
   if (isOnline()) return say(['play', c.name], state.have?.includes(c.id) ? 'Switching…' : 'On its way to your keychain…');
-  say(['play', c.name], `Waiting for your keychain, last online ${ago(state.seen)}. Open your hotspot settings, then press its button once.`);
+  say(['play', c.name], `Waiting for your keychain, last online ${ago(state.seen)}. Open your hotspot settings, then press switch 2 once.`);
 }
 function lights() {
   $('led').hidden = !state; $('quit').hidden = !key;
   $('led').textContent = isOnline() ? 'online' : `offline, playing its own copy`; $('led').classList.toggle('on', !!isOnline());
   const on = state?.clips.find((c) => c.id === state.playing), fav = state?.clips.find((c) => c.id === state.favorite);
-  $('ticker').textContent = state ? `★ now playing: ${on?.name ?? 'nothing yet'} ★ ${state.clips.length} clips in the folder ${fav ? `★ favorite: ${fav.name} ` : ''}★ press once: reconnect ★ twice: favorite ★ hold: restart ★` : '★ welcome ★ GIFs ★ photos ★ words ★ doodles ★ all on a very small screen ★';
+  $('ticker').textContent = state ? `★ now playing: ${on?.name ?? 'nothing yet'} ★ ${state.clips.length} clips in the folder ${fav ? `★ favorite: ${fav.name} ` : ''}★ switch 1: sleep and wake ★ hold it: power off ★ switch 2: resync ★ twice: favorite ★ hold it: code ★ hold both: restart ★` : '★ welcome ★ GIFs ★ photos ★ words ★ doodles ★ all on a very small screen ★';
 }
 
 // ---- the preview plays like the real screen does
@@ -135,7 +136,7 @@ let showAll = false;
 $('more').onclick = () => { showAll = !showAll; render(); };
 function render() {
   const inside = !!key || looking;
-  $('connect').hidden = inside; $('maker').hidden = !inside; $('library').hidden = !state?.clips.length || (tab === 'draw' && media?.kind === 'drawing');
+  $('connect').hidden = inside && (!!key || !joining); $('maker').hidden = !inside; $('library').hidden = !state?.clips.length || (tab === 'draw' && media?.kind === 'drawing');
   $('sendbar').hidden = !media;
   $('case').classList.toggle('editing', !!media?.crop); $('case').classList.toggle('drawing', tab === 'draw' && media?.kind === 'drawing');
   document.body.classList.toggle('sketch', tab === 'draw' && media?.kind === 'drawing' && !busy);
@@ -170,8 +171,10 @@ function sure(el, question, run) {
 }
 
 // Changes show at once and are put back if the website says no. Only the newest answer counts.
-let turn = 0;
+let turn = 0, newest = 0;
 function accept(s) {
+  if (s.v < newest) return watch();   // answers can arrive out of order
+  newest = s.v ?? 0;
   state = s; try { localStorage.setItem('keychain.state', JSON.stringify(s)); } catch {}
   setScreen(s.screen); render(); if (!media && !busy) describe(); showCurrent(); watch();
 }
@@ -181,7 +184,7 @@ async function act(run, guess) {
   try { const s = await (await run()).json(); if (mine === turn) accept(s); return true; }
   catch (e) { if (mine === turn) { if (guess) { state = before; render(); showCurrent(); } oops(e); } return false; }
 }
-function choose(id) { if (media) close(); act(() => api('POST', `api/select?id=${id}`), { current: id }); scrollTo({ top: 0, behavior: calm ? 'auto' : 'smooth' }); }
+function choose(id) { if (media) close(); act(() => api('POST', `api/select?id=${id}&at=${Date.now()}`), { current: id }); scrollTo({ top: 0, behavior: calm ? 'auto' : 'smooth' }); }
 const favorite = (id) => act(() => api('POST', `api/favorite?id=${id}`), { favorite: state.favorite === id ? null : id });
 
 // Looks often while a clip is on its way, and now and then otherwise. That also tells the keychain someone is here.
@@ -199,6 +202,7 @@ function watch() {
   }, waiting && Date.now() < hurryUntil ? 1500 : 20000);
 }
 const refresh = () => act(() => api('GET', 'api/state'));
+document.addEventListener('visibilitychange', () => { if (document.hidden && scanning) { stopScan(); describe(); } });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && key && !busy) refresh(); });
 addEventListener('online', () => { if (key && !busy) refresh(); });
 
@@ -325,7 +329,27 @@ tabs.forEach((b, i) => {
   b.onkeydown = (e) => { const to = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (to) { const n = tabs[(i + to + tabs.length) % tabs.length]; n.focus(); n.click(); } };
 });
 $('cancel').onclick = close;
-$('tryIt').onclick = () => { looking = true; openTab('ready'); };
+$('tryIt').onclick = () => { stopScan(); looking = true; joining = false; openTab('ready'); };
+
+// ---- connecting with the camera
+let scanning = null;
+const HOLD_STILL = 'Hold the code inside the square.';
+function stopScan() { scanning?.abort(); scanning = null; $('finder').hidden = true; $('scan').textContent = 'Scan QR code'; }
+$('scan').hidden = !canScan(); $('appHint').textContent = canScan() ? 'Or point your phone’s own camera app at it.' : 'Point your phone’s camera app at it.';
+$('camera').addEventListener('lost', () => { stopScan(); oops(new Error('The camera stopped. Tap “Scan QR code” to try again.')); });
+$('scan').onclick = async () => {
+  if (scanning) { stopScan(); return describe(); }
+  const mine = scanning = new AbortController();
+  $('finder').hidden = false; $('finderNote').textContent = 'Allow the camera when your phone asks.'; $('scan').textContent = 'Stop'; say(['scan'], 'Looking for the code…');
+  try {
+    await scan($('camera'), (text) => {
+      const code = CODE.exec(text.slice(text.indexOf('#')));
+      if (code) { stopScan(); say(['connect'], 'Got it!'); location.hash = code[1]; return true; }   // the same as opening the code's link
+      $('finderNote').textContent = text.startsWith('WIFI:') ? 'That one is for adding your hotspot, so scan it with your camera app. For this page, hold switch 2 for 2 seconds.' : 'That is a different code. Hold switch 2 on your keychain for 2 seconds.';
+    }, { signal: mine.signal });
+    if (scanning === mine && $('finderNote').textContent.startsWith('Allow')) $('finderNote').textContent = HOLD_STILL;
+  } catch (e) { if (scanning === mine) { stopScan(); oops(e); } }
+};
 
 // ---- fingers on the preview: they draw, or move the picture
 const at = (e) => { const r = canvas.getBoundingClientRect(), b = canvas.clientLeft, k = screen.w / canvas.clientWidth; return [(e.clientX - r.left - b) * k, (e.clientY - r.top - b) * k]; };
@@ -362,7 +386,7 @@ canvas.onkeydown = (e) => {
 
 // ---- sending
 $('send').onclick = async () => {
-  if (!key) return say(['error'], 'Connect your keychain first: press its button 3 times and scan the code with your camera.', true);
+  if (!key) { joining = true; render(); $('connect').scrollIntoView({ block: 'center' }); return say(['error'], 'Connect your keychain first. Then it can play what you make.', true); }
   if (media.kind === 'drawing' && drawing.empty && !drawing.steps.length) return say(['draw'], 'Draw something first.', true);
   const name = media.name, from = media, controls = [...document.querySelectorAll('#maker button, #maker input, #maker textarea, #sendbar button')];
   busy = true; render(); controls.forEach((el) => (el.disabled = true));
@@ -379,7 +403,7 @@ $('send').onclick = async () => {
 
 // ---- leaving: this phone forgets the keychain. The keychain itself does not change.
 sure($('quit'), 'Sure?', () => {
-  turn++; clearTimeout(timer); forgetEverything(); mem.clear(); thumbs.clear(); key = null; state = null; looking = false; busy = false;
+  turn++; clearTimeout(timer); forgetEverything(); mem.clear(); thumbs.clear(); key = null; state = null; newest = 0; looking = joining = false; busy = false;
   drawing = new Drawing(screen); $('words').value = style.text = ''; openTab('ready');
   say(['quit'], 'Signed out on this phone. Your keychain keeps playing. Scan its code to come back.');
 });

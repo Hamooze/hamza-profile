@@ -1,59 +1,55 @@
 // Keychain screen for the XIAO ESP32-S3.
-// Core 1 plays the saved clip from flash forever and needs no network. Core 0 looks for the hotspot now and then,
-// asks the website what should be playing, and downloads it into the slot that is not on screen.
+// Core 1 plays clips from memory and watches the buttons. It never waits for the network, so everything on the keychain
+// keeps working with no hotspot at all. Core 0 stays on the hotspot whenever there is one, asks the website what should
+// be playing, and quietly fills the shelf (shelf.h) with the rest of the library so that switching is instant.
 #include <Arduino.h>
 #include <DNSServer.h>
 #include <JPEGDEC.h>
-#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <cJSON.h>
-#include <esp_http_client.h>
-#include <esp_partition.h>
-#include <rom/crc.h>
+#include "link.h"
 #include "screen.h"
+#include "shelf.h"
 
-// From ESP-IDF. Declared here because an Arduino header with the same file name hides the real one.
-extern "C" esp_err_t esp_crt_bundle_attach(void *conf);
-
-static const int BUTTON = 0;                          // the BOOT button on the XIAO
-static const uint32_t LINGER = 120000;                // stay online this long after a button press or a new clip
-static const uint32_t POLL = 10000;                   // while online
-static const uint32_t IDLE = 5 * 60000;               // between quick checks otherwise
-static const uint32_t SAVE_EVERY = 65536;             // how often a download notes how far it got
+static const int BUTTONS[] = {0, 5};                  // the BOOT button on the XIAO, and one wired between D4 and GND
+static const uint32_t CLICK_GAP = 350, HOLD = 1200;   // presses closer together than this count as one go; longer is a hold
 static const uint32_t SETUP_CODE = 60000;             // the add-a-phone code gives way to the clip after this
-static const uint32_t HUNT_BUTTON = 20000;            // how long to look for a saved phone after a button press
-static const uint32_t HUNT_ADDED = 180000;            // and after adding one: time to go and switch its hotspot on
-static const int MAX_PHONES = 6;
+static const uint32_t SITE_CODE = 45000;              // and the website code after this
 static const uint32_t SETUP_LIMIT = 10 * 60000;       // the setup Wi-Fi turns itself off after this, to save the battery
+static const uint32_t LOOK_ASKED = 20000;             // how long to look for a phone before saying there is none
+static const uint32_t LOOK_ADDED = 180000;            // and after adding one: time to go and switch its hotspot on
+static const uint32_t LOOK_HARD = 90000;              // keep looking this long after losing a phone or starting up
+static const uint32_t PIECE = 512 * 1024;             // clips fetched ahead of time come in pieces, with a check-in between
+static const int MAX_PHONES = 6;
 
-struct Clip { char id[17] = ""; uint32_t size = 0, crc = 0; };
 struct Phone { char name[33]; char pass[65]; };
 
-static Preferences prefs;
 static Screen lcd;
 static ScreenConfig sc;
 static bool lcdOk = false;
 static JPEGDEC jpeg;
-static const esp_partition_t *slotPart[2];
-static const uint8_t *slotMem[2];
-static Clip slotClip[2];
-static volatile int playSlot = -1, wantSlot = -1;     // wantSlot is set by the network side, playSlot by the player
-static volatile bool syncNow = true, setupMode = false, showCode = false;
-static volatile bool wantSetup = false, phoneAdded = false, closeSetup = false;
-static volatile uint32_t codeUntil = 0, noteUntil = 0;   // 0 = off
-static volatile bool asked = false;                   // a person is waiting, so tell them if something fails
-static const char *volatile noteA = "", *volatile noteB = "";
-static volatile int noteSeq = 0;
+static volatile bool setupMode = false, showCode = false, wantSetup = false, phoneAdded = false, closeSetup = false;
+static volatile bool asked = false;                   // someone pressed the button and is waiting, so say how it goes
+static volatile bool online = false, tellSite = false;
+static volatile uint32_t codeUntil = 0, noteUntil = 0, toastUntil = 0;   // 0 = off
+static const char *volatile noteA = "", *volatile noteB = "", *volatile toastText = "";
+static volatile int noteSeq = 0, toastSeq = 0, switches = 0;
 static Phone phones[MAX_PHONES];
 static volatile int phoneCount = 0;
 static String site, deviceId, deviceKey, apName, apPass;
+static char pick[17] = ""; static int pickRev = -1;   // a switch made here, for the website to hear about
+static int libraryRev = -1;
 
 static void startTimer(volatile uint32_t &t, uint32_t ms) { t = (millis() + ms) | 1; }
 static bool running(volatile uint32_t &t) {           // switches itself off, so it stays right after weeks of running
   if (t && (int32_t)(t - millis()) <= 0) t = 0;
   return t;
 }
+static bool past(uint32_t t) { return (int32_t)(millis() - t) >= 0; }
+static void note(const char *a, const char *b, uint32_t ms = 6000) { noteA = a; noteB = b; noteSeq = noteSeq + 1; startTimer(noteUntil, ms); }
+// A line along the bottom of the clip, for things that need no more than a glance.
+static void toast(const char *text, uint32_t ms = 2500) { toastText = text; startTimer(toastUntil, ms); toastSeq = toastSeq + 1; Serial.printf("[toast] %s\n", text); }
 
 // ---------------------------------------------------------------- the phones it knows
 
@@ -73,31 +69,6 @@ static void addPhone(const String &name, const String &pass) {   // newest first
   savePhones();
 }
 
-// ---------------------------------------------------------------- clips in flash
-
-static bool clipOk(int s) {
-  const Clip &c = slotClip[s]; const uint8_t *m = slotMem[s];
-  if (!m || c.size < 24 || c.size > slotPart[s]->size || memcmp(m, "KCL1", 4)) return false;
-  uint32_t total; memcpy(&total, m + 12, 4);
-  uint16_t n; memcpy(&n, m + 8, 2);
-  if (total != c.size || !n || 16u + n * 8u >= c.size) return false;
-  uint64_t at = 16 + n * 8;
-  for (int i = 0; i < n; i++) { uint32_t len; memcpy(&len, m + 16 + i * 8, 4); at += len; if (at > c.size) return false; }
-  return at == c.size && crc32_le(0, m, c.size) == c.crc;
-}
-static void loadSlots() {
-  for (int s = 0; s < 2; s++) {
-    slotPart[s] = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)(0x40 + s), nullptr);
-    spi_flash_mmap_handle_t h; const void *p = nullptr;
-    if (slotPart[s] && esp_partition_mmap(slotPart[s], 0, slotPart[s]->size, SPI_FLASH_MMAP_DATA, &p, &h) == ESP_OK) slotMem[s] = (const uint8_t *)p;
-    char k[8]; snprintf(k, sizeof k, "slot%d", s);
-    prefs.getBytes(k, &slotClip[s], sizeof(Clip));
-  }
-  int a = prefs.getInt("active", -1);
-  if (a >= 0 && a < 2 && clipOk(a)) wantSlot = a;
-  else for (int s = 0; s < 2; s++) if (clipOk(s)) wantSlot = s;
-}
-
 // ---------------------------------------------------------------- what is on the screen
 
 static int drawMcu(JPEGDRAW *d) { lcd.pushImage(d->x, d->y, d->iWidth, d->iHeight, (lgfx::swap565_t *)d->pPixels); return 1; }
@@ -113,147 +84,179 @@ static void message(const char *a, const char *b, const String &qr) {
 }
 static String codeUrl() { return site + "/#" + deviceId + "." + deviceKey; }
 
-static void player() {
-  static int frame = 0, still = -1; static uint32_t due = 0, frames = 0, bad = 0, busy = 0, since = 0;
-  static int notice = -1;
+// Shown until the first clip arrives: a face that looks around.
+static void hello() {
+  static uint32_t due = 0; static int step = 0;
+  if (!lcdOk || !past(due)) { delay(20); return; }
+  int w = lcd.width(), h = lcd.height(), look = (int[]){0, 0, 1, 1, 0, -1, -1, 0}[step % 8] * w / 24; bool blink = step % 8 == 4;
+  lcd.startWrite();
+  if (!step) lcd.fillScreen(lcd.color565(255, 95, 196));
+  for (int s = -1; s <= 1; s += 2) {
+    int x = w / 2 + s * w / 6, y = h * 2 / 5;
+    lcd.fillCircle(x, y, w / 9, blink ? lcd.color565(255, 95, 196) : TFT_WHITE);
+    if (blink) lcd.fillRect(x - w / 9, y - 3, w * 2 / 9, 6, TFT_BLACK); else lcd.fillCircle(x + look, y, w / 18, TFT_BLACK);
+  }
+  lcd.fillArc(w / 2, h * 11 / 20, w / 9, w / 9 - 6, 20, 160, TFT_BLACK);
+  lcd.setTextColor(TFT_BLACK, lcd.color565(255, 95, 196)); lcd.setTextDatum(textdatum_t::middle_center); lcd.setFont(&fonts::Font2);
+  lcd.drawString("press the button", w / 2, h * 9 / 10);
+  lcd.endWrite();
+  step++; due = millis() + (blink ? 140 : 600);
+}
 
-  bool code = running(codeUntil), clip = wantSlot >= 0 || playSlot >= 0;
+static void player() {
+  static Playing *now = nullptr;
+  static int frame = 0, shownToast = 0, notice = -1; static bool still = false, band = false;
+  static uint32_t at = 0, due = 0, frames = 0, bad = 0, busy = 0, since = 0;
+
+  bool code = running(codeUntil), clip = now || nextUp;
   if (!code) showCode = false;
-  int n = running(noteUntil) ? 4 : setupMode && (code || !clip) ? 1 : showCode && !setupMode ? 2 : 0;
-  if (!n && !clip) n = site.length() && phoneCount ? 2 : 3;
+  int n = running(noteUntil) ? 4 : setupMode && (code || !clip) ? 1 : showCode && !setupMode ? 2 : !clip ? 3 : 0;
   int seen = n == 4 ? 100 + noteSeq : n;
   if (seen != notice) {
-    notice = seen; still = -1; frame = 0;
+    notice = seen; still = false; frame = 0; band = false;
     if (n == 1) message("Scan to add your phone", apName.c_str(), "WIFI:T:WPA;S:" + apName + ";P:" + apPass + ";;");
-    if (n == 2) message("Scan to add clips", "", site.length() ? codeUrl() : "");
-    if (n == 3) message("Ready", "Press the button to start", "");
+    if (n == 2) message("Scan to open the page", "", codeUrl());
     if (n == 4) message(noteA, noteB, "");
-    static const char *names[] = {"clip", "add-a-phone code", "website code", "ready", ""};
+    static const char *names[] = {"clip", "add-a-phone code", "website code", "hello", ""};
     if (n == 4) Serial.printf("[screen] \"%s / %s\"\n", noteA, noteB); else Serial.printf("[screen] %s\n", names[n]);
     if (!n && lcdOk) lcd.fillScreen(TFT_BLACK);
   }
-  if (wantSlot >= 0 && wantSlot != playSlot) { playSlot = wantSlot; frame = 0; still = -1; due = millis(); }
-  if (n || playSlot < 0) { delay(30); return; }
+  if (n == 3) return hello();
+  if (n) { delay(30); return; }
+  if (nextUp) {
+    Playing *p = __atomic_exchange_n(&nextUp, (Playing *)nullptr, __ATOMIC_ACQ_REL);
+    if (now) { free(now->mem); delete now; }
+    now = p; frame = 0; still = false; due = millis();
+    Serial.printf("[play] %s\n", now->id);
+  }
 
-  const uint8_t *m = slotMem[playSlot];
+  bool talk = running(toastUntil);
+  int w = lcdOk ? lcd.width() : sc.w, h = lcdOk ? lcd.height() : sc.h, line = sc.round ? h / 4 : 26;
+  if (lcdOk && (talk != band || (talk && shownToast != toastSeq))) {   // the clip is kept out of the strip while it shows
+    if (talk) {
+      lcd.clearClipRect(); lcd.fillRect(0, h - line, w, line, TFT_BLACK); lcd.fillRect(0, h - line, w, 2, lcd.color565(255, 95, 196));
+      lcd.setTextColor(lcd.color565(184, 255, 46), TFT_BLACK); lcd.setTextDatum(textdatum_t::middle_center); lcd.setFont(&fonts::Font2);
+      lcd.drawString(toastText, w / 2, h - line + (sc.round ? 14 : line / 2 + 1));
+      lcd.setClipRect(0, 0, w, h - line);
+    } else { lcd.clearClipRect(); still = false; }
+    band = talk; shownToast = toastSeq;
+  }
+
+  const uint8_t *m = now->mem;
   uint16_t count; memcpy(&count, m + 8, 2);
-  if (count == 1 && still == playSlot) { delay(50); return; }     // a photo only needs drawing once
-  static uint32_t at = 0; if (frame == 0) at = 16 + count * 8;
+  if (still) { delay(20); return; }                   // a photo only needs drawing once
+  if (frame == 0) at = 16 + count * 8;
   uint32_t len; uint16_t ms; memcpy(&len, m + 16 + frame * 8, 4); memcpy(&ms, m + 20 + frame * 8, 2);
-
   int32_t wait = (int32_t)(due - millis());
-  if (wait > 0) delay(min<int32_t>(wait, 50));
-  if ((int32_t)(due - millis()) > 0) return;
+  if (wait > 0) delay(min<int32_t>(wait, 20));
+  if (!past(due)) return;
   uint32_t t = micros();
   if (jpeg.openRAM((uint8_t *)m + at, len, drawMcu)) {
     jpeg.setPixelType(RGB565_BIG_ENDIAN);
     if (lcdOk) lcd.startWrite();
-    if (!jpeg.decode((lcdOk ? lcd.width() - jpeg.getWidth() : 0) / 2, (lcdOk ? lcd.height() - jpeg.getHeight() : 0) / 2, 0)) bad++;
+    if (!jpeg.decode((w - jpeg.getWidth()) / 2, (h - jpeg.getHeight()) / 2, 0)) bad++;
     if (lcdOk) lcd.endWrite();
     jpeg.close();
   } else bad++;
   busy += micros() - t; frames++;
   due += ms; if ((int32_t)(millis() - due) > 500) due = millis();   // fell behind: carry on from now
-  at += len; if (++frame >= count) { frame = 0; still = playSlot; }
+  at += len; if (++frame >= count) { frame = 0; still = count == 1; }
   if (millis() - since > 10000) {
-    Serial.printf("[play] %s %u frames in %u ms, %u us each, %u bad\n", slotClip[playSlot].id, frames, millis() - since, busy / frames, bad);
+    if (count > 1) Serial.printf("[play] %s %u frames in %u ms, %u us each, %u bad\n", now->id, frames, millis() - since, busy / frames, bad);
     since = millis(); frames = busy = 0;
   }
 }
 
 // ---------------------------------------------------------------- talking to the website
 
-struct Http {
-  esp_http_client_handle_t h = nullptr;
-  Http(const String &path, esp_http_client_method_t method) {
-    esp_http_client_config_t c = {};
-    static String url; url = site + path;
-    c.url = url.c_str(); c.method = method; c.timeout_ms = 15000; c.buffer_size = 4096; c.buffer_size_tx = 1024;
-    c.crt_bundle_attach = esp_crt_bundle_attach; c.keep_alive_enable = true; c.disable_auto_redirect = true;
-    h = esp_http_client_init(&c);
-    if (h) esp_http_client_set_header(h, "Authorization", ("Bearer " + deviceId + "." + deviceKey).c_str());
-  }
-  ~Http() { if (h) { esp_http_client_close(h); esp_http_client_cleanup(h); } }
-};
+static Link site_;
+struct Want { Clip list[MAX_LIST]; int n = 0, rev = -1, poll = 15; char play[17] = "", fav[17] = ""; };
+static Want want;                                     // what the website said last
 
-static void note(const char *a, const char *b, uint32_t ms = 6000) { noteA = a; noteB = b; noteSeq = noteSeq + 1; startTimer(noteUntil, ms); }
+static String auth() { return "Bearer " + deviceId + "." + deviceKey; }
+static void copyId(char *to, cJSON *j) { to[0] = 0; if (cJSON_IsString(j) && strlen(j->valuestring) == 16) strcpy(to, j->valuestring); }
 
-static bool askSite(Clip &want) {
-  Http c("/api/sync", HTTP_METHOD_POST);
-  if (!c.h) return false;
-  char body[160];
-  int n = snprintf(body, sizeof body, "{\"w\":%d,\"h\":%d,\"round\":%s,\"playing\":\"%s\"}", lcdOk ? lcd.width() : sc.w, lcdOk ? lcd.height() : sc.h,
-                   sc.round ? "true" : "false", playSlot >= 0 ? slotClip[playSlot].id : "");
-  esp_http_client_set_header(c.h, "Content-Type", "application/json");
-  if (esp_http_client_open(c.h, n) != ESP_OK || esp_http_client_write(c.h, body, n) != n) { Serial.println("[net] website not reachable"); return false; }
-  esp_http_client_fetch_headers(c.h);
-  char reply[512]; int got = 0, r;
-  while (got < (int)sizeof reply - 1 && (r = esp_http_client_read(c.h, reply + got, sizeof reply - 1 - got)) > 0) got += r;
+static bool askSite(Want &w) {
+  static char body[900], reply[4096];
+  int n = snprintf(body, sizeof body, "{\"w\":%d,\"h\":%d,\"round\":%s,\"playing\":\"%s\",", lcdOk ? lcd.width() : sc.w, lcdOk ? lcd.height() : sc.h, sc.round ? "true" : "false", playId);
+  { Hold h;
+    if (pick[0]) n += snprintf(body + n, sizeof body - n, "\"pick\":\"%s\",\"rev\":%d,", pick, pickRev);
+    n += snprintf(body + n, sizeof body - n, "\"have\":[");
+    const char *comma = "";
+    for (auto &s : shelf) if (s.c.id[0] && s.done == s.c.size && n < (int)sizeof body - 24) { n += snprintf(body + n, sizeof body - n, "%s\"%s\"", comma, s.c.id); comma = ","; }
+    snprintf(body + n, sizeof body - n, "]}"); }
+  int got = 0;
+  int code = site_.ask(site + "/api/sync", auth(), body, 200, [&](const uint8_t *d, int len) { if (got + len >= (int)sizeof reply) return false; memcpy(reply + got, d, len); got += len; return true; });
+  if (code != 200) { if (code) Serial.printf("[net] website said %d\n", code); else Serial.println("[net] website not reachable"); return false; }
   reply[got] = 0;
-  int code = esp_http_client_get_status_code(c.h);
-  if (code != 200) { Serial.printf("[net] website said %d\n", code); return false; }
-  want = Clip();
   cJSON *j = cJSON_Parse(reply); if (!j) return false;
-  cJSON *k = cJSON_GetObjectItem(j, "clip"), *id = cJSON_GetObjectItem(k, "id"), *size = cJSON_GetObjectItem(k, "size"), *crc = cJSON_GetObjectItem(k, "crc");
-  if (cJSON_IsString(id) && strlen(id->valuestring) == 16 && cJSON_IsNumber(size) && cJSON_IsNumber(crc)) {
-    strcpy(want.id, id->valuestring); want.size = (uint32_t)size->valuedouble; want.crc = (uint32_t)crc->valuedouble;
+  w = Want();
+  copyId(w.play, cJSON_GetObjectItem(j, "play")); copyId(w.fav, cJSON_GetObjectItem(j, "favorite"));
+  if (cJSON *r = cJSON_GetObjectItem(j, "rev")) w.rev = r->valueint;
+  if (cJSON *p = cJSON_GetObjectItem(j, "poll")) w.poll = constrain(p->valueint, 1, 600);
+  cJSON *c; cJSON_ArrayForEach(c, cJSON_GetObjectItem(j, "clips")) {
+    cJSON *size = cJSON_GetObjectItem(c, "size"), *crc = cJSON_GetObjectItem(c, "crc");
+    if (w.n == MAX_LIST) break;
+    Clip &to = w.list[w.n]; copyId(to.id, cJSON_GetObjectItem(c, "id"));
+    if (to.id[0] && cJSON_IsNumber(size) && cJSON_IsNumber(crc)) { to.size = (uint32_t)size->valuedouble; to.crc = (uint32_t)crc->valuedouble; w.n++; }
   }
   cJSON_Delete(j);
   return true;
 }
 
-// Downloads into the spare slot. How far it got is saved, so it carries on after a dropout or a flat battery.
-static bool download(const Clip &want, int s) {
-  if (want.size > slotPart[s]->size) return false;
-  char key[8]; snprintf(key, sizeof key, "slot%d", s);
-  uint32_t off = 0;
-  if (prefs.getString("dlId", "") == want.id && prefs.getInt("dlSlot", -1) == s) off = prefs.getUInt("dlOff", 0);
-  else {
-    prefs.remove(key); slotClip[s] = Clip();
-    prefs.putUInt("dlOff", 0); prefs.putInt("dlSlot", s); prefs.putString("dlId", want.id);
-  }
-  if (off > want.size) off = 0;
-  Serial.printf("[net] downloading %s from %u of %u\n", want.id, off, want.size);
-  static uint8_t page[4096];
-  Http c(String("/api/clip?id=") + want.id, HTTP_METHOD_GET);
-  if (!c.h) return false;
-  char range[32]; snprintf(range, sizeof range, "bytes=%u-", off);
-  esp_http_client_set_header(c.h, "Range", range);
-  if (esp_http_client_open(c.h, 0) != ESP_OK) return false;
-  esp_http_client_fetch_headers(c.h);
-  if (esp_http_client_get_status_code(c.h) != 206) return false;
-  while (off < want.size) {
-    int fill = 0, need = min<uint32_t>(sizeof page, want.size - off);
-    while (fill < need) {
-      int r = esp_http_client_read(c.h, (char *)page + fill, need - fill);
-      if (r <= 0) { Serial.printf("[net] connection lost at %u, will resume\n", off); return false; }
-      fill += r;
-    }
-    if (esp_partition_erase_range(slotPart[s], off, 4096) != ESP_OK || esp_partition_write(slotPart[s], off, page, fill) != ESP_OK) return false;
-    off += fill;
-    if (off % SAVE_EVERY == 0) prefs.putUInt("dlOff", off);
-    vTaskDelay(1);
-  }
-  prefs.remove("dlId");
-  slotClip[s] = want;
-  if (!clipOk(s)) { Serial.println("[net] download was damaged, starting again"); slotClip[s] = Clip(); return false; }
-  prefs.putBytes(key, &slotClip[s], sizeof(Clip));
-  return true;
+// Fetches list[at], or the next piece of it. What has arrived is kept, so it carries on after a dropout.
+enum Fetch { FAILED, PART, DONE, NO_ROOM };
+static Fetch fetch(const Want &w, int at, bool all) {
+  const Clip &c = w.list[at];
+  int i = findSaved(c.id);
+  if (i >= 0 && shelf[i].done == c.size) return DONE;
+  if (i < 0 && (i = makeRoom(w.list, w.n, at)) < 0) return NO_ROOM;
+  Saved &s = shelf[i];
+  uint32_t from = s.done, to = all ? c.size : min(c.size, from + PIECE), t = millis();
+  char range[40]; snprintf(range, sizeof range, "bytes=%u-%u", from, to - 1);
+  int code = site_.ask(site + "/api/clip?id=" + c.id, auth(), nullptr, 206, [&](const uint8_t *d, int len) { return s.done + len <= c.size && append(i, d, len); }, range);
+  if (code == 404 || code == 416) { Hold h; forget(i); return FAILED; }
+  Serial.printf("[net] %s: %u to %u of %u, %lu ms\n", c.id, from, s.done, c.size, millis() - t);
+  if (s.done < c.size) return s.done == to ? PART : FAILED;
+  if (s.crcSoFar != c.crc) { Serial.println("[net] download was damaged, starting again"); Hold h; forget(i); return FAILED; }
+  saveEntry(i);
+  return DONE;
 }
-static void activate(int s) {
-  prefs.putInt("active", s); wantSlot = s;
-  while (playSlot != s) delay(10);                    // the old slot may only be reused once the player has left it
-  Serial.printf("[net] now playing %s\n", slotClip[s].id);
-}
+
+// One check-in. "changed" says whether something new went on screen.
 static bool syncOnce(bool &changed) {
-  Clip want; changed = false;
-  if (!askSite(want)) return false;
-  if (!want.id[0] || (playSlot >= 0 && !strcmp(slotClip[playSlot].id, want.id))) return true;
-  int spare = playSlot == 0 ? 1 : 0;
-  if (strcmp(slotClip[spare].id, want.id) && !download(want, spare)) return false;
-  activate(spare); changed = true;
-  Clip again; askSite(again);                         // tells the website it has arrived
+  static Want w; int before = switches; changed = false;
+  if (!askSite(w)) return false;
+  Hold *h = new Hold();
+  if (strcmp(favId, w.fav)) { strcpy(favId, w.fav); prefs.putString("fav", favId); }
+  bool mine = before != switches;                     // switched here while the question was on its way: this answer is out of date
+  if (!mine) {
+    if (w.rev != libraryRev) { libraryRev = w.rev; prefs.putInt("rev", w.rev); if (pick[0]) { pick[0] = 0; prefs.remove("pick"); } }
+    want = w;
+  }
+  delete h;
+  if (mine || !w.play[0] || !strcmp(w.play, playId)) return true;
+  int at = 0; while (at < w.n && strcmp(w.list[at].id, w.play)) at++;
+  if (at == w.n) return true;
+  if (!isHere(w.play)) {
+    if (asked) toast("getting your clip...", 60000);
+    Fetch f = fetch(w, at, true);
+    if (f != DONE) return f == NO_ROOM;
+  }
+  if (before == switches) changed = playClip(w.play);
   return true;
+}
+// Gets one more piece of the rest of the library. Returns false when there is nothing left to do.
+static bool fetchAhead() {
+  static uint32_t holdOff = 0;
+  if (!past(holdOff)) return false;
+  for (int i = 0; i < want.n; i++) {
+    if (isHere(want.list[i].id)) continue;
+    Fetch f = fetch(want, i, false);
+    if (f == FAILED) holdOff = millis() + 5000;
+    if (f != NO_ROOM) return f != FAILED;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- first-time setup page
@@ -261,13 +264,14 @@ static bool syncOnce(bool &changed) {
 static WebServer web(80);
 static DNSServer dns;
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Add your phone</title>
-<style>body{font:17px/1.45 ui-rounded,system-ui,sans-serif;margin:0;padding:28px 22px;background:#dfe9ec;color:#12262d;max-width:440px}
-h1{font-size:26px;margin:0 0 6px}label{display:block;margin:18px 0 6px;font-weight:600}input{width:100%;box-sizing:border-box;font:inherit;padding:13px;border:1.5px solid #7b949c;border-radius:12px;background:#fff}
-button{width:100%;margin-top:24px;font:inherit;font-weight:700;padding:15px;border:0;border-radius:14px;background:#12262d;color:#fff}p{margin:0 0 10px}small{display:block;margin-top:6px;color:#48616a}form+small{margin-top:20px}</style>
-<h1>Add your phone</h1><p>Do this once. After that the keychain joins this phone’s hotspot by itself.</p>
+<style>body{font:16px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:0;padding:18px;background:#5b2be0;color:#1d1140}
+main{max-width:420px;margin:0 auto;background:#fff8dc;border:3px solid #1d1140;box-shadow:6px 6px 0 #1d1140}header{padding:9px 14px;background:#ff5fc4;border-bottom:3px solid #1d1140;font-weight:700}
+div{padding:16px}h1{font-size:22px;margin:0 0 6px}label{display:block;margin:18px 0 6px;font-weight:700}input{width:100%;box-sizing:border-box;font:inherit;padding:12px;border:3px solid #1d1140;border-radius:0;background:#fff;color:#1d1140}
+button{width:100%;margin-top:24px;font:inherit;font-weight:700;padding:14px;border:3px solid #1d1140;background:#b8ff2e;color:#1d1140;box-shadow:4px 4px 0 #1d1140}p{margin:0 0 10px}small{display:block;margin-top:6px;color:#5d4f86}form+small{margin-top:20px}</style>
+<main><header>add_phone.exe</header><div><h1>Add your phone</h1><p>Do this once. After that the keychain joins this phone’s hotspot by itself.</p>
 <form method=post action=/save><label for=s>Hotspot name</label><input id=s name=s required maxlength=32 autocapitalize=off autocorrect=off autocomplete=off><small>On an iPhone this is the phone’s name, in Settings, General, About.</small>
 <label for=p>Hotspot password</label><input id=p name=p required minlength=8 maxlength=63 autocapitalize=off autocorrect=off autocomplete=off><small>It’s in Settings, under Personal Hotspot.</small>%SITE%<button>Add this phone</button></form>
-<small>On an iPhone, also turn on Maximize Compatibility on that page. The keychain can’t see the hotspot without it.</small>)HTML";
+<small>On an iPhone, also turn on Maximize Compatibility on that page. The keychain can’t see the hotspot without it.</small></div></main>)HTML";
 
 static void startSetup() {
   if (setupMode) return;
@@ -283,7 +287,7 @@ static void startSetup() {
       if (!s.length() || (p.length() && p.length() < 8)) { web.sendHeader("Location", "/"); web.send(303); return; }
       addPhone(s, p);
       if (u.startsWith("http")) { while (u.endsWith("/")) u.remove(u.length() - 1); prefs.putString("site", u); site = u; }
-      web.send(200, "text/html; charset=utf-8", "<!doctype html><meta name=viewport content='width=device-width'><body style='font:18px/1.45 system-ui;padding:28px;background:#dfe9ec;color:#12262d'><h1>Added</h1><p>Now turn on your hotspot and keep its settings page open. The keychain will connect by itself.</p>");
+      web.send(200, "text/html; charset=utf-8", "<!doctype html><meta name=viewport content='width=device-width'><body style='font:17px/1.5 ui-monospace,Menlo,monospace;padding:28px;background:#fff8dc;color:#1d1140'><h1>Added</h1><p>Now turn on your hotspot and keep its settings page open. The keychain will connect by itself.</p>");
       delay(600); phoneAdded = true;
     });
     web.onNotFound([] {
@@ -295,103 +299,143 @@ static void startSetup() {
   web.begin(); setupMode = true; startTimer(codeUntil, SETUP_CODE);
   Serial.printf("[setup] join Wi-Fi \"%s\" from a phone\n", apName.c_str());
 }
-static void endSetup() { web.stop(); dns.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF); codeUntil = 0; phoneAdded = closeSetup = false; setupMode = false; }
+static void endSetup() { delay(20); web.stop(); dns.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF); codeUntil = 0; phoneAdded = closeSetup = false; setupMode = false; }
 
 enum Join { NONE_NEAR, REFUSED, JOINED };
-// One look around: joins the strongest hotspot it has saved. Going straight to its channel keeps this quick.
+// One look around: joins the strongest hotspot it has saved. It tries the last phone's channel first, which is ten times
+// quicker than looking everywhere.
 static Join joinPhone() {
+  static int lastChannel = 0;
   uint32_t t = millis();
-  WiFi.mode(WIFI_STA); WiFi.setSleep(true);
-  int n = WiFi.scanNetworks(false, false, false, 120), net = -1, who = -1;
-  for (int i = 0; i < n; i++) for (int k = 0; k < phoneCount; k++)
-    if (loose(WiFi.SSID(i)) == loose(phones[k].name) && (net < 0 || WiFi.RSSI(i) > WiFi.RSSI(net))) { net = i; who = k; }
-  if (net < 0) { WiFi.scanDelete(); Serial.printf("[net] no saved phone nearby, looked for %lu ms\n", millis() - t); return NONE_NEAR; }
-  String name = WiFi.SSID(net); uint8_t mac[6]; memcpy(mac, WiFi.BSSID(net), 6); int ch = WiFi.channel(net);
+  if (WiFi.getMode() != WIFI_STA) { WiFi.mode(WIFI_STA); WiFi.setSleep(true); WiFi.setAutoReconnect(false); }
+  int net = -1, who = -1;
+  for (int pass = lastChannel ? 0 : 1; pass < 2 && net < 0; pass++) {
+    WiFi.scanDelete();
+    int n = WiFi.scanNetworks(false, false, false, 120, pass ? 0 : lastChannel);
+    for (int i = 0; i < n; i++) for (int k = 0; k < phoneCount; k++)
+      if (loose(WiFi.SSID(i)) == loose(phones[k].name) && (net < 0 || WiFi.RSSI(i) > WiFi.RSSI(net))) { net = i; who = k; }
+  }
+  if (net < 0) { WiFi.scanDelete(); return NONE_NEAR; }
+  String name = WiFi.SSID(net); uint8_t mac[6]; memcpy(mac, WiFi.BSSID(net), 6); int ch = lastChannel = WiFi.channel(net);
   WiFi.scanDelete();
   WiFi.begin(name.c_str(), phones[who].pass, ch, mac);
-  for (int i = 0; i < 120 && WiFi.status() != WL_CONNECTED; i++) delay(100);
+  for (int i = 0; i < 120 && WiFi.status() != WL_CONNECTED && WiFi.status() != WL_CONNECT_FAILED; i++) delay(100);
   bool ok = WiFi.status() == WL_CONNECTED;
   Serial.printf("[net] %s a saved phone, %lu ms\n", ok ? "joined" : "was refused by", millis() - t);
+  if (!ok) WiFi.disconnect();
   return ok ? JOINED : REFUSED;
 }
 
+static uint32_t awayUntil = 0;                        // for testing: behave as if every hotspot is gone
 static void network(void *) {
-  uint32_t next = 0, setupAt = 0, hunt = 0; bool added = false;
+  uint32_t setupAt = 0, askedAt = 0, lookHard = millis() + LOOK_HARD, nextLook = 0, nextAsk = 0, patience = LOOK_ASKED;
+  int refused = 0, misses = 0; bool person = false, added = false;
   for (;;) {
     if (setupMode) {
       dns.processNextRequest(); web.handleClient();
-      if (phoneAdded) { endSetup(); added = syncNow = true; hunt = HUNT_ADDED; note("Phone added", "Now turn on its hotspot", HUNT_ADDED); }
-      else if (closeSetup || (millis() - setupAt > SETUP_LIMIT && !WiFi.softAPgetStationNum())) endSetup();
+      if (phoneAdded) { endSetup(); person = false; added = asked = true; patience = LOOK_ADDED; note("Phone added", "Now turn on its hotspot", LOOK_ADDED); }
+      else if (closeSetup || (millis() - setupAt > SETUP_LIMIT && !WiFi.softAPgetStationNum())) { endSetup(); lookHard = millis() + LOOK_HARD; }
       delay(5); continue;
     }
-    if (wantSetup) { wantSetup = false; noteUntil = 0; startSetup(); setupAt = millis(); continue; }
-    if (!phoneCount || (!syncNow && (int32_t)(next - millis()) > 0)) { delay(50); continue; }
-    bool linger = syncNow, person = asked; syncNow = asked = false;
-    if (person) hunt = HUNT_BUTTON;
+    if (wantSetup) { wantSetup = false; noteUntil = 0; online = false; site_.close(); startSetup(); setupAt = millis(); continue; }
+    if (!phoneCount || !site.length()) { delay(50); continue; }
+    if (asked && !person) { person = true; askedAt = millis(); refused = 0; nextLook = nextAsk = millis(); lookHard = millis() + max(LOOK_HARD, patience); }
 
-    Join j = NONE_NEAR; uint32_t since = millis();
-    for (int refused = 0; site.length() && !wantSetup;) {
-      j = joinPhone();
-      if (j == JOINED || (j == REFUSED && ++refused == 2)) break;     // phones sometimes refuse the first try
-      if (j == NONE_NEAR && millis() - since >= hunt) break;
-      delay(200);
+    if (awayUntil && !past(awayUntil)) { if (WiFi.status() == WL_CONNECTED) WiFi.disconnect(); } else awayUntil = 0;
+    if (WiFi.status() != WL_CONNECTED) {
+      if (online) { online = false; site_.close(); lookHard = millis() + LOOK_HARD; nextLook = millis(); Serial.println("[net] hotspot gone, clips keep playing"); }
+      if (past(nextLook)) {
+        Join j = awayUntil ? NONE_NEAR : joinPhone();
+        if (j == JOINED) { online = true; refused = 0; nextAsk = millis(); continue; }
+        if (j == REFUSED) refused++;
+        bool hard = !past(lookHard);
+        nextLook = millis() + (hard ? 500 : 45000);
+        if (!hard) WiFi.mode(WIFI_OFF);               // between looks the radio is off: it is the biggest drain on the battery
+      }
+      if (person && (refused >= 3 || millis() - askedAt > patience)) {
+        noteUntil = 0;
+        if (refused >= 3) note("Wrong password?", "Press 3x, then 3x again"); else toast("no hotspot. clips still play", 4000);
+        person = added = asked = false; patience = LOOK_ASKED;
+      }
+      if (!person) tidy();
+      delay(30); continue;
     }
-    if (added) noteUntil = 0;
-    if (wantSetup) { added = false; hunt = 0; continue; }
-    if (person || added) {
-      if (!site.length()) note("No website set", "Press the button to add it");
-      else if (j == NONE_NEAR) note("No saved phone nearby", "Press twice to add this one");
-      else if (j == REFUSED) note("Wrong password?", "Press twice to add it again");
-      else if (added) { showCode = true; startTimer(codeUntil, 45000); }   // straight on to the website
+
+    if (past(nextAsk) || tellSite) {
+      tellSite = false;
+      bool changed, ok = syncOnce(changed);
+      if (ok) misses = 0; else misses++;
+      if (person && (ok || misses >= 3)) {
+        noteUntil = 0;
+        if (added && ok) { showCode = true; startTimer(codeUntil, SITE_CODE); }      // straight on to the website
+        else toast(!ok ? "website not answering" : changed ? "got it!" : "connected, up to date", 2500);
+        person = added = asked = false; patience = LOOK_ASKED;
+      }
+      if (misses >= 3) { misses = 0; WiFi.disconnect(); continue; }                  // connected, but nothing gets through: join again
+      nextAsk = millis() + (changed ? 0 : ok ? want.poll * 1000 : 1000);             // after a change it checks in at once, to say so
+      continue;
     }
-    if (j == JOINED) {
-      bool tell = person || added; uint32_t until = millis() + (linger ? LINGER : 0);
-      do {
-        bool changed, ok = syncOnce(changed);
-        if (!ok && tell) note("Website not reachable", "Will try again");
-        tell = false;
-        if (changed || syncNow) { until = millis() + LINGER; syncNow = asked = false; }
-        if (!ok && WiFi.status() != WL_CONNECTED) break;
-        for (uint32_t t = millis(); millis() - t < POLL && (int32_t)(until - millis()) > 0 && !syncNow && !wantSetup;) delay(50);
-      } while ((int32_t)(until - millis()) > 0 && !wantSetup);
-    }
-    added = false; hunt = 0;
-    WiFi.disconnect(true); WiFi.mode(WIFI_OFF);       // the radio is the biggest drain on the battery
-    next = millis() + IDLE;
+    if (!fetchAhead() && !tidy()) delay(30); else delay(5);
   }
 }
 
-// ---------------------------------------------------------------- button, USB commands, start-up
+// ---------------------------------------------------------------- buttons, USB commands, start-up
 
-static void press() {
+static void reconnect() { asked = true; toast(online ? "checking for new clips..." : "looking for your phone...", LOOK_ASKED + 5000); }
+
+// Swaps between the favorite and whatever was on before it. Everything it needs is already on the keychain.
+static void swap() {
+  const char *to = favId[0] && strcmp(playId, favId) && isHere(favId) ? favId : lastId;
+  char id[17]; strcpy(id, to);
+  if (!id[0] || !strcmp(id, playId) || !isHere(id)) return toast(favId[0] ? "nothing to swap to yet" : "star a clip on the page first", 3000);
+  Hold h;
+  if (!playClip(id)) return;
+  switches = switches + 1; tellSite = true; strcpy(pick, id); pickRev = libraryRev; prefs.putString("pick", pick);
+  toast(!strcmp(id, favId) ? "your favorite" : "back to the last one", 1500);
+}
+static void presses(int n) {
   noteUntil = 0;
-  if (setupMode && !running(codeUntil)) startTimer(codeUntil, SETUP_CODE);   // setup is still on but its code timed out: show it again
-  else if (setupMode) closeSetup = true;
-  else if (showCode || !phoneCount || !site.length()) { showCode = false; codeUntil = 0; wantSetup = true; }
-  else { showCode = true; startTimer(codeUntil, 45000); syncNow = asked = true; }
+  Serial.printf("[button] %d\n", n);
+  if (n >= 3 || !phoneCount || !site.length()) {      // codes: the website first, then adding another phone
+    if (setupMode) { if (running(codeUntil)) closeSetup = true; else startTimer(codeUntil, SETUP_CODE); }
+    else if (showCode || !phoneCount || !site.length()) { showCode = false; codeUntil = 0; wantSetup = true; }
+    else { showCode = true; startTimer(codeUntil, SITE_CODE); }
+  } else if (setupMode) closeSetup = true;
+  else if (running(codeUntil)) { codeUntil = 0; showCode = false; }
+  else if (n == 2) swap();
+  else reconnect();
 }
-static void button() {
-  static uint32_t down = 0; static bool longDone = false;
-  bool pressed = !digitalRead(BUTTON);
-  if (pressed && !down) { down = millis(); longDone = false; }
-  if (pressed && down && !longDone && millis() - down > 5000) { longDone = true; prefs.remove("phones"); ESP.restart(); }
-  if (!pressed && down) {
-    if (!longDone && millis() - down > 40) press();
-    down = 0;
+static void restart() { prefs.putBool("again", true); Serial.println("[button] restarting"); delay(100); ESP.restart(); }
+static void buttons() {
+  static uint32_t since = 0, last = 0; static bool was = false, held = false; static int count = 0;
+  bool down = false; for (int b : BUTTONS) down |= !digitalRead(b);
+  uint32_t t = millis();
+  if (down != was && t - since > 25) {
+    was = down; since = t;
+    if (!down && held) restart();                     // only after letting go: the BOOT button means something else during a restart
+    if (!down) { count++; last = t; }
   }
+  if (down && was && !held && t - since > HOLD) { held = true; count = 0; toast("let go to restart", 60000); }
+  if (!down && !was && count && t - last > CLICK_GAP) { int n = count; count = 0; presses(n); }
 }
+
 static void info() {
   Serial.printf("[info] id=%s site=%s phones=%d screen=%s %dx%d %s\n", deviceId.c_str(), site.length() ? site.c_str() : "(not set)",
                 phoneCount, sc.driver, sc.w, sc.h, lcdOk ? "running" : "not running");
-  Serial.printf("[info] crc check %s, playing=%s, free ram %u, free psram %u\n", crc32_le(0, (const uint8_t *)"123456789", 9) == 0xCBF43926 ? "ok" : "WRONG",
-                playSlot >= 0 ? slotClip[playSlot].id : "nothing", ESP.getFreeHeap(), ESP.getFreePsram());
+  Hold h; bool used[256]; usedBlocks(used); int saved = 0, spare = 0; for (auto &s : shelf) saved += s.c.id[0] && s.done == s.c.size; for (int b = 0; b < blockCount; b++) spare += !used[b];
+  Serial.printf("[info] %s, playing=%s favorite=%s last=%s, %d clips saved, %d of %d blocks free, connections=%u, free ram %u, free psram %u\n", online ? "online" : "offline",
+                playId[0] ? playId : "nothing", favId[0] ? favId : "none", lastId[0] ? lastId : "none", saved, spare, blockCount, site_.opened, ESP.getFreeHeap(), ESP.getFreePsram());
 }
 static void command(String s) {
   s.trim();
   if (s == "info") info();
-  else if (s == "sync") syncNow = true;
-  else if (s == "press") press();
-  else if (s.startsWith("site ")) { site = s.substring(5); site.trim(); prefs.putString("site", site); syncNow = true; info(); }
+  else if (s == "press") presses(1);
+  else if (s == "press 2") presses(2);
+  else if (s == "press 3") presses(3);
+  else if (s == "hold") restart();
+  else if (s.startsWith("away ")) { awayUntil = (millis() + s.substring(5).toInt() * 1000) | 1; Serial.println("[usb] pretending there is no hotspot"); }
+  else if (s == "forget phones") { prefs.remove("phones"); ESP.restart(); }
+  else if (s.startsWith("site ")) { site = s.substring(5); site.trim(); prefs.putString("site", site); site_.close(); asked = true; info(); }
   else if (s.startsWith("screen ")) {
     // screen <driver> <w> <h> <round> <sck> <mosi> <dc> <cs> <rst> <bl> <invert> <bgr> <rotation> <offx> <offy> <mhz>   (GPIO numbers, -1 = not wired)
     ScreenConfig c; int v[15];
@@ -399,7 +443,7 @@ static void command(String s) {
     if (n != 16 || (strcmp(c.driver, "none") && !Screen::known(c.driver))) { Serial.println("[screen] not understood"); return; }
     c.w = v[0]; c.h = v[1]; c.round = v[2]; c.sck = v[3]; c.mosi = v[4]; c.dc = v[5]; c.cs = v[6]; c.rst = v[7]; c.bl = v[8]; c.invert = v[9]; c.bgr = v[10]; c.rotation = v[11]; c.offx = v[12]; c.offy = v[13]; c.mhz = v[14];
     prefs.putBytes("screen", &c, sizeof c); Serial.println("[screen] saved, restarting"); delay(200); ESP.restart();
-  } else if (s.length()) Serial.println("[usb] commands: info, sync, press, site <address>, screen <...>");
+  } else if (s.length()) Serial.println("[usb] commands: info, press, press 2, press 3, hold, away <seconds>, forget phones, site <address>, screen <...>");
 }
 
 #ifdef SELFTEST
@@ -408,7 +452,7 @@ static void command(String s) {
 
 void setup() {
   Serial.begin(115200); Serial.setTxTimeoutMs(0);     // never wait for a computer that is not there
-  pinMode(BUTTON, INPUT_PULLUP);
+  for (int b : BUTTONS) pinMode(b, INPUT_PULLUP);
   prefs.begin("keychain");
   uint64_t mac = ESP.getEfuseMac(); uint8_t *b = (uint8_t *)&mac; char id[13];
   snprintf(id, sizeof id, "%02x%02x%02x%02x%02x%02x", b[0], b[1], b[2], b[3], b[4], b[5]); deviceId = id;
@@ -422,16 +466,21 @@ void setup() {
   deviceKey = prefs.getString("key"); apPass = prefs.getString("ap"); site = prefs.getString("site", SITE_URL);
   if (prefs.getBytesLength("screen") == sizeof sc) prefs.getBytes("screen", &sc, sizeof sc);
   lcdOk = sc.driver[0] && strcmp(sc.driver, "none") && lcd.start(sc);
-  loadSlots(); loadPhones();
-  if (!phoneCount) { wantSetup = true; syncNow = false; }
+#ifdef SELFTEST
+  prefs.end(); prefs.begin("selftest"); prefs.clear();   // real phones and settings are left alone
+#endif
+  openShelf(); loadPhones();
+  libraryRev = pickRev = prefs.getInt("rev", -1); strlcpy(pick, prefs.getString("pick", "").c_str(), sizeof pick);
+  if (!phoneCount) wantSetup = true;
+  if (prefs.getBool("again", false)) { prefs.remove("again"); if (phoneCount) reconnect(); }
   delay(300); Serial.println("\n[start] keychain screen"); info();
 #ifdef SELFTEST
-  xTaskCreatePinnedToCore(selftest, "selftest", 12288, nullptr, 1, nullptr, 0); return;
+  xTaskCreatePinnedToCore(selftest, "selftest", 16384, nullptr, 1, nullptr, 0); return;
 #endif
-  xTaskCreatePinnedToCore(network, "network", 12288, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(network, "network", 16384, nullptr, 1, nullptr, 0);
 }
 void loop() {
   static String line;
   while (Serial.available()) { char c = Serial.read(); if (c == '\n' || c == '\r') { command(line); line = ""; } else if (line.length() < 200) line += c; }
-  button(); player();
+  buttons(); player();
 }

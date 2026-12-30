@@ -1,108 +1,166 @@
-// Runs the real check-in and download code on the board against a small pretend website, also on the board, that
-// hangs up mid-download and sends damaged data. Needs no hotspot. Build with: pio run -e selftest
+// Runs the real check-in, download, storage and switching code on the board against a small pretend website, also on
+// the board, that hangs up mid-download and sends damaged data. Needs no hotspot. It uses its own settings, but saved
+// clips may be overwritten; they are fetched again later. Build with: pio run -e selftest
 #include <WiFiServer.h>
 #include "selftest_clip.h"   // TEST_CLIP, TEST_ID, TEST_CRC: any clip saved by the website
 
-static volatile uint32_t hangUpAfter = 0, firstByte = 0, served = 0;
-static volatile bool damage = false, offerClip = true;
+struct Fake { char id[17]; uint32_t size, crc; int kind; };      // kind 0 is the real animation, others are made-up photos
+static Fake fakes[10]; static int fakeCount = 0;
+static volatile int offered[10], offeredCount = 0, playing_ = -1, favorite_ = -1, rev_ = 1;
+static volatile uint32_t hangUpAfter = 0, firstByte = 0, clipRequests = 0, hangUpIdle = 0;
+static volatile bool damage = false;
+static String lastBody;
+
+// A photo of any size: a real frame, then padding that decoders ignore.
+static void fakeBytes(const Fake &f, uint32_t off, uint8_t *to, uint32_t n) {
+  if (!f.kind) { memcpy(to, TEST_CLIP + off, n); return; }
+  uint32_t at = 16 + 48 * 8, len; for (int i = 0; i < f.kind * 4; i++) { memcpy(&len, TEST_CLIP + 16 + i * 8, 4); at += len; }
+  memcpy(&len, TEST_CLIP + 16 + f.kind * 4 * 8, 4);
+  uint8_t head[24] = {'K', 'C', 'L', '1', 240, 0, 240, 0, 1}; uint32_t body = f.size - 24; uint16_t ms = 1000;
+  memcpy(head + 12, &f.size, 4); memcpy(head + 16, &body, 4); memcpy(head + 20, &ms, 2);
+  for (uint32_t i = 0; i < n; i++) { uint32_t p = off + i; to[i] = p < 24 ? head[p] : p - 24 < len ? TEST_CLIP[at + p - 24] : (uint8_t)(p * 7 + f.kind); }
+}
+static int addFake(uint32_t size) {
+  Fake &f = fakes[fakeCount]; f.kind = fakeCount; f.size = size; f.crc = 0; snprintf(f.id, sizeof f.id, "%016x", 0xabc0 + fakeCount);
+  if (!f.kind) { strcpy(f.id, TEST_ID); f.size = sizeof TEST_CLIP; }
+  static uint8_t buf[2048]; for (uint32_t at = 0; at < f.size; at += sizeof buf) { uint32_t n = min<uint32_t>(sizeof buf, f.size - at); fakeBytes(f, at, buf, n); f.crc = crc32_le(f.crc, buf, n); }
+  return fakeCount++;
+}
+static void offer(std::initializer_list<int> list, int play, int fav = -1) {   // in the order the real website uses
+  int n = 0; if (play >= 0) offered[n++] = play; if (fav >= 0 && fav != play) offered[n++] = fav;
+  for (int i : list) if (i != play && i != fav) offered[n++] = i;
+  offeredCount = n; if (play != playing_) rev_ = rev_ + 1; playing_ = play; favorite_ = fav;
+}
 
 static void fakeSite(void *) {
   WiFiServer server(8080); server.begin();
   for (;;) {
     WiFiClient c = server.available(); if (!c) { delay(2); continue; }
-    String head; uint32_t t = millis();
-    while (c.connected() && millis() - t < 3000 && !head.endsWith("\r\n\r\n")) { if (c.available()) head += (char)c.read(); else delay(1); }   // let the client run
-    if (head.startsWith("POST /api/sync")) {
-      char b[160]; int n = offerClip ? snprintf(b, sizeof b, "{\"clip\":{\"id\":\"%s\",\"size\":%u,\"crc\":%u}}", TEST_ID, (unsigned)sizeof TEST_CLIP, TEST_CRC) : snprintf(b, sizeof b, "{\"clip\":null}");
-      c.printf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", n, b);
-    } else {
-      int r = head.indexOf("bytes="); uint32_t from = r < 0 ? 0 : head.substring(r + 6).toInt(), sent = 0; firstByte = from;
-      c.printf("HTTP/1.1 206 Partial Content\r\nContent-Length: %u\r\nConnection: close\r\n\r\n", (unsigned)(sizeof TEST_CLIP - from));
-      uint8_t buf[1024];
-      while (from + sent < sizeof TEST_CLIP && c.connected() && !(hangUpAfter && sent >= hangUpAfter)) {
-        uint32_t n = min<uint32_t>(sizeof buf, sizeof TEST_CLIP - from - sent); memcpy(buf, TEST_CLIP + from + sent, n);
-        if (damage && sent == 0) buf[n / 2] ^= 0x55;
-        if (c.write(buf, n) != n) break; sent += n;
+    uint32_t quiet = millis();
+    while (c.connected() && !(hangUpIdle && millis() - quiet > hangUpIdle)) {
+      String head; uint32_t t = millis();
+      if (!c.available()) { delay(1); continue; }
+      while (c.connected() && millis() - t < 3000 && !head.endsWith("\r\n\r\n")) { if (c.available()) head += (char)c.read(); else delay(1); }
+      if (head.startsWith("POST /api/sync")) {
+        int want = head.substring(head.indexOf("Content-Length: ") + 16).toInt(); String b;
+        while (c.connected() && (int)b.length() < want && millis() - t < 3000) { if (c.available()) b += (char)c.read(); else delay(1); }
+        lastBody = b;
+        int p = b.indexOf("\"pick\":\"");                          // like the real one: a switch on the keychain counts until someone chooses here
+        if (p > 0 && b.substring(b.indexOf("\"rev\":") + 6).toInt() == rev_) for (int i = 0; i < fakeCount; i++) if (b.substring(p + 8, p + 24) == fakes[i].id) playing_ = i;
+        String r = "{\"play\":" + (playing_ < 0 ? String("null") : "\"" + String(fakes[playing_].id) + "\"") + ",\"favorite\":" + (favorite_ < 0 ? String("null") : "\"" + String(fakes[favorite_].id) + "\"") +
+                   ",\"rev\":" + rev_ + ",\"poll\":2,\"clips\":[";
+        for (int i = 0; i < offeredCount; i++) { Fake &f = fakes[offered[i]]; r += String(i ? "," : "") + "{\"id\":\"" + f.id + "\",\"size\":" + f.size + ",\"crc\":" + f.crc + "}"; }
+        r += "]}"; c.printf("HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n%s", r.length(), r.c_str());
+      } else {
+        clipRequests = clipRequests + 1;
+        int which = -1; for (int i = 0; i < fakeCount; i++) if (head.indexOf(fakes[i].id) > 0) which = i;
+        int at = head.indexOf("bytes="), dash = head.indexOf('-', at); if (which < 0 || at < 0) { c.print("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n"); continue; }
+        uint32_t from = head.substring(at + 6).toInt(), to = min<uint32_t>(head.substring(dash + 1).toInt(), fakes[which].size - 1), n = to - from + 1, sent = 0; firstByte = from;
+        c.printf("HTTP/1.1 206 Partial Content\r\nContent-Length: %u\r\n\r\n", n);
+        static uint8_t buf[4096]; bool cut = false;
+        while (sent < n && c.connected()) {
+          if (hangUpAfter && sent >= hangUpAfter) { cut = true; break; }
+          uint32_t k = min<uint32_t>(sizeof buf, n - sent); fakeBytes(fakes[which], from + sent, buf, k);
+          if (damage && sent == 0) buf[k / 2] ^= 0x55;
+          if (c.write(buf, k) != k) break; sent += k;
+        }
+        if (cut) { delay(20); break; }
       }
-      served = sent;
+      quiet = millis();
     }
-    delay(20); c.stop();
+    c.stop();
   }
 }
 static int failures = 0;
 static void check(const char *what, bool ok) { Serial.printf("[test] %s  %s\n", ok ? "PASS" : "FAIL", what); if (!ok) failures++; }
+static bool onScreen(int f) { return !strcmp(playId, fakes[f].id); }
+static void forgetAll() { for (int i = 0; i < MAX_SAVED; i++) forget(i); }
+static void reread() {                                              // what a restart does
+  for (int i = 0; i < MAX_SAVED; i++) { char k[4]; snprintf(k, sizeof k, "c%d", i); shelf[i] = Saved(); if (prefs.isKey(k)) prefs.getBytes(k, &shelf[i], sizeof(Saved)); }
+}
 
-static int fetch(const char *path, const char *form, String &out) {
-  Http c(path, form ? HTTP_METHOD_POST : HTTP_METHOD_GET); int n = form ? strlen(form) : 0;
-  if (form) esp_http_client_set_header(c.h, "Content-Type", "application/x-www-form-urlencoded");
-  if (esp_http_client_open(c.h, n) != ESP_OK) return -1;
-  if (n) esp_http_client_write(c.h, form, n);
-  esp_http_client_fetch_headers(c.h);
-  out = ""; char b[256]; int r; while ((r = esp_http_client_read(c.h, b, sizeof b)) > 0) out.concat(b, r);
-  return esp_http_client_get_status_code(c.h);
+static int visit(const char *path, const char *form, String &out) {
+  esp_http_client_config_t c = {}; String url = site + path; c.url = url.c_str(); c.timeout_ms = 5000; c.disable_auto_redirect = true; c.method = form ? HTTP_METHOD_POST : HTTP_METHOD_GET;
+  auto h = esp_http_client_init(&c); int n = form ? strlen(form) : 0, code = -1;
+  if (form) esp_http_client_set_header(h, "Content-Type", "application/x-www-form-urlencoded");
+  if (esp_http_client_open(h, n) == ESP_OK) {
+    if (n) esp_http_client_write(h, form, n);
+    esp_http_client_fetch_headers(h); out = ""; char b[256]; int r; while ((r = esp_http_client_read(h, b, sizeof b)) > 0) out.concat(b, r);
+    code = esp_http_client_get_status_code(h);
+  }
+  esp_http_client_close(h); esp_http_client_cleanup(h); return code;
 }
 
 static void selftest(void *) {
   delay(1500);
   WiFi.mode(WIFI_AP); WiFi.softAP("Keychain-test", apPass.c_str());
   String keepSite = site; site = "http://" + WiFi.softAPIP().toString() + ":8080";
+  addFake(0); for (int i = 1; i <= 5; i++) addFake(18000 + i * 9000); for (int i = 6; i <= 9; i++) addFake((i == 6 ? 32 : 31) * 65536 - i);   // the tests leave 3 blocks alone, so three of 32 would not fit here
   xTaskCreatePinnedToCore(fakeSite, "site", 8192, nullptr, 2, nullptr, 0); delay(500);
-  bool changed; int before = playSlot; String was = before >= 0 ? slotClip[before].id : "";
-  check("starts with a saved clip playing", before >= 0 && was != TEST_ID);
+  bool changed; uint32_t t;
+  forgetAll(); playId[0] = lastId[0] = 0;
 
-  offerClip = false;
-  check("website with no clip chosen leaves the old one playing", syncOnce(changed) && !changed && playSlot == before);
-  offerClip = true; hangUpAfter = 200000;
-  check("hotspot drops mid-download: reported as unfinished", !syncOnce(changed));
-  check("  and the old clip is still playing", playSlot == before && clipOk(before));
-  uint32_t saved = prefs.getUInt("dlOff", 0);
-  check("  and its progress is saved", saved >= 131072 && saved <= 200000);
+  Serial.println("[test] -- downloading");
+  offer({0}, -1); check("nothing chosen yet: nothing happens", syncOnce(changed) && !changed && !playId[0]);
+  offer({0}, 0); hangUpAfter = 200000;
+  check("hotspot drops mid-download: reported as unfinished", !syncOnce(changed) && !changed);
+  uint32_t got = shelf[findSaved(TEST_ID)].done; reread(); uint32_t kept = shelf[findSaved(TEST_ID)].done;
+  check("  after a flat battery it still has the finished blocks", got > 150000 && got < 220000 && kept == got / BLOCK * BLOCK && kept >= 131072);
   check("drops a second time", !syncOnce(changed));
-  check("  after resuming, not starting over", firstByte == saved);
-  hangUpAfter = 0; uint32_t t = millis();
-  check("third try finishes", syncOnce(changed) && changed);
-  Serial.printf("[test] resumed at %u of %u, took %u ms\n", firstByte, (unsigned)sizeof TEST_CLIP, millis() - t);
-  check("  new clip is playing and intact", playSlot == 1 - before && !strcmp(slotClip[playSlot].id, TEST_ID) && !memcmp(slotMem[playSlot], TEST_CLIP, sizeof TEST_CLIP));
-  check("  old clip is kept as a spare", clipOk(before));
-  check("checking again downloads nothing", syncOnce(changed) && !changed);
+  check("  after resuming, not starting over", firstByte == kept);
+  hangUpAfter = 0; t = millis();
+  check("third try finishes and plays", syncOnce(changed) && changed && onScreen(0)); Serial.printf("[test] resumed at %u of %u, %lu ms\n", firstByte, (unsigned)sizeof TEST_CLIP, millis() - t);
+  check("checking again changes nothing", syncOnce(changed) && !changed);
+  offer({0, 1}, 1); damage = true;
+  check("damaged download is refused", !syncOnce(changed) && onScreen(0) && findSaved(fakes[1].id) < 0);
+  damage = false; check("  and the next try is clean", syncOnce(changed) && changed && onScreen(1));
 
-  // Same again with damaged data, after making the board forget this clip.
-  wantSlot = before; while (playSlot != before) delay(10);
-  char k[8]; snprintf(k, sizeof k, "slot%d", 1 - before); prefs.remove(k); slotClip[1 - before] = Clip();
-  damage = true;
-  check("damaged download is refused", !syncOnce(changed) && playSlot == before && !slotClip[1 - before].id[0]);
-  damage = false;
-  check("  and the next try is clean", syncOnce(changed) && changed && !strcmp(slotClip[playSlot].id, TEST_ID));
-  site = "http://" + WiFi.softAPIP().toString() + ":9";
-  check("website down: keeps playing", !syncOnce(changed) && playSlot >= 0);
+  Serial.println("[test] -- one open connection");
+  uint32_t open = site_.opened, slow = 0; for (int i = 0; i < 10; i++) { t = millis(); syncOnce(changed); slow = max<uint32_t>(slow, millis() - t); }
+  check("ten check-ins share one connection", site_.opened == open); Serial.printf("[test] slowest check-in %u ms\n", slow);
+  hangUpIdle = 300; delay(700); check("a connection the website closed is replaced without a failure", syncOnce(changed) && site_.opened == open + 1); hangUpIdle = 0;
 
-  // Adding phones through the real setup page.
-  WiFi.mode(WIFI_OFF); delay(200); phoneCount = 0; prefs.remove("phones");
+  Serial.println("[test] -- the whole library, ahead of time");
+  offer({0, 1, 2, 3, 4, 5}, 1, 3); syncOnce(changed); while (fetchAhead()) delay(1);
+  bool all = true; for (int i = 0; i <= 5; i++) all &= isHere(fakes[i].id); check("every clip is on the keychain", all);
+  uint32_t asks = clipRequests; offer({0, 1, 2, 3, 4, 5}, 4, 3); t = millis();
+  check("switching to one needs no download", syncOnce(changed) && changed && onScreen(4) && clipRequests == asks); Serial.printf("[test] switched in %lu ms, check-in included\n", millis() - t);
+  check("the website hears what is here", (syncOnce(changed), lastBody.indexOf(fakes[5].id) > 0 && lastBody.indexOf(String("\"playing\":\"") + fakes[4].id) > 0));
+
+  Serial.println("[test] -- with no network at all");
+  String real = site; site = "http://" + WiFi.softAPIP().toString() + ":9"; site_.close();
+  check("website down: keeps playing", !syncOnce(changed) && onScreen(4));
+  t = millis(); swap(); uint32_t took = millis() - t; check("two presses switch to the favorite", onScreen(3)); Serial.printf("[test] switched in %u ms\n", took);
+  swap(); check("two more switch back", onScreen(4)); swap();
+  site = real; site_.close();
+  check("back online: the website hears about it and does not undo it", syncOnce(changed) && !changed && onScreen(3) && playing_ == 3);
+  offer({0, 1, 2, 3, 4, 5}, 2, 3); check("a new choice on the website wins", syncOnce(changed) && changed && onScreen(2) && !pick[0]);
+
+  Serial.println("[test] -- running out of room");
+  forgetAll(); site_.close();
+  offer({0, 6, 7, 8, 1}, 6, 7); check("a 2 MB clip downloads", syncOnce(changed) && onScreen(6)); t = millis();
+  while (fetchAhead()) delay(1); Serial.printf("[test] filled up in %lu ms\n", millis() - t);
+  check("the favorite is here", isHere(fakes[7].id)); check("small ones that fit are here too", isHere(fakes[0].id) && isHere(fakes[1].id)); check("the one that does not fit is left out", !isHere(fakes[8].id));
+  asks = clipRequests; for (int i = 0; i < 20; i++) fetchAhead(); check("  and it does not keep trying", clipRequests == asks);
+  offer({0, 6, 7, 8, 1, 9}, 9, 7); check("a new 2 MB clip still fits, by dropping what matters least", syncOnce(changed) && changed && onScreen(9) && isHere(fakes[7].id));
+  t = millis(); swap(); Serial.printf("[test] switched to a 2 MB favorite in %lu ms\n", millis() - t); check("switching to a full-size favorite works", onScreen(7));
+
+  Serial.println("[test] -- adding phones");
+  site_.close(); WiFi.mode(WIFI_OFF); delay(200); phoneCount = 0;
   startSetup(); site = "http://" + WiFi.softAPIP().toString();
   xTaskCreatePinnedToCore([](void *) { while (setupMode) { web.handleClient(); delay(2); } vTaskDelete(nullptr); }, "portal", 8192, nullptr, 1, nullptr, 0);
   String page;
-  check("phones are sent to the add-a-phone page by themselves", fetch("/hotspot-detect.html", nullptr, page) == 200 && page.indexOf("Hotspot password") > 0);
-  check("a password that is too short is not saved", fetch("/save", "s=Phone&p=short", page) == 303 && phoneCount == 0);
-  int code = fetch("/save", "s=Sam%E2%80%99s+iPhone&p=first-password", page);
-  for (int i = 0; i < 200 && !phoneAdded; i++) delay(10);   // it replies first, then closes the page
+  check("phones are sent to the add-a-phone page by themselves", visit("/hotspot-detect.html", nullptr, page) == 200 && page.indexOf("Hotspot password") > 0);
+  check("a password that is too short is not saved", visit("/save", "s=Phone&p=short", page) == 303 && phoneCount == 0);
+  int code = visit("/save", "s=Sam%E2%80%99s+iPhone&p=first-password", page); for (int i = 0; i < 200 && !phoneAdded; i++) delay(10);
   check("adding a phone works", code == 200 && phoneAdded && phoneCount == 1 && !strcmp(phones[0].name, "Sam\u2019s iPhone"));
-  check("the same phone typed with a plain ' and new password replaces it", fetch("/save", "s=sam%27s+iphone&p=second-password", page) == 200 && phoneCount == 1 && !strcmp(phones[0].pass, "second-password"));
-  endSetup(); delay(50);
+  check("the same phone typed with a plain ' and new password replaces it", visit("/save", "s=sam%27s+iphone&p=second-password", page) == 200 && phoneCount == 1 && !strcmp(phones[0].pass, "second-password"));
+  delay(700); endSetup(); delay(50);
   for (int i = 1; i <= 7; i++) addPhone("Other " + String(i), "password" + String(i));
   check("keeps the 6 newest phones", phoneCount == MAX_PHONES && !strcmp(phones[0].name, "Other 7") && !strcmp(phones[5].name, "Other 2"));
-  Phone was6[MAX_PHONES]; memcpy(was6, phones, sizeof phones); memset(phones, 0, sizeof phones); phoneCount = 0; loadPhones();
-  check("  and still has them after a restart", phoneCount == MAX_PHONES && !memcmp(was6, phones, sizeof phones));
-  uint32_t look = millis(); Join j = joinPhone(); look = millis() - look;
-  check("no saved phone nearby: says so and does not hang", j == NONE_NEAR && look < 6000);
-  Serial.printf("[test] one look around takes %u ms\n", look);
-  for (int i = 0; i < 3; i++) {
-    uint32_t a = millis(); WiFi.mode(WIFI_OFF); uint32_t b = millis(); WiFi.mode(WIFI_STA); uint32_t c = millis();
-    int n = WiFi.scanNetworks(false, false, false, 120); uint32_t d = millis(); WiFi.scanDelete();
-    int m = WiFi.scanNetworks(false, false, false, 120, 6); uint32_t e = millis(); WiFi.scanDelete();
-    Serial.printf("[test] radio off %u, on %u, all channels %u (%d found), one channel %u (%d found)\n", b - a, c - b, d - c, n, e - d, m);
-  }
-  phoneCount = 0; prefs.remove("phones");
-  site = keepSite; WiFi.mode(WIFI_OFF);
-  Serial.printf("[test] DONE %d failures, free ram %u, lowest %u\n", failures, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+  t = millis(); Join j = joinPhone(); check("no saved phone nearby: says so and does not hang", j == NONE_NEAR && millis() - t < 6000);
+
+  prefs.clear(); WiFi.mode(WIFI_OFF);
+  Serial.printf("[test] DONE %d failures, free ram %u, lowest %u, free psram %u\n", failures, ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getFreePsram());
   vTaskDelete(nullptr);
 }

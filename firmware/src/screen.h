@@ -42,7 +42,7 @@ public:
     }
     setPanel(panel);
     if (!init()) return false;
-    setRotation(c.rotation); setBrightness(160); fillScreen(TFT_BLACK);
+    setRotation(c.rotation); setBrightness(255); fillScreen(TFT_BLACK);
     return true;
   }
 };

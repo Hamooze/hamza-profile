@@ -1,5 +1,5 @@
 // Keychain screen for the XIAO ESP32-S3.
-// Core 1 plays clips from memory and watches the buttons. It never waits for the network, so everything on the keychain
+// Core 1 plays clips from memory and watches the switches. It never waits for the network, so everything on the keychain
 // keeps working with no hotspot at all. Core 0 stays on the hotspot whenever there is one, asks the website what should
 // be playing, and quietly fills the shelf (shelf.h) with the rest of the library so that switching is instant.
 #include <Arduino.h>
@@ -8,12 +8,17 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <cJSON.h>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
+#include <esp_wifi.h>
 #include "link.h"
 #include "screen.h"
 #include "shelf.h"
 
-static const int BUTTONS[] = {0, 5};                  // the BOOT button on the XIAO, and one wired between D4 and GND
-static const uint32_t CLICK_GAP = 350, HOLD = 1200;   // presses closer together than this count as one go; longer is a hold
+static const int SWITCH_1 = 5, SWITCH_2 = 6;           // wired from D4 and D5 to GND
+static const int BOOT = 0;                            // the small button on the XIAO does the same as switch 2
+static const int LIGHT = 8;                           // D9: where the screen's BL pin goes, so that sleeping can turn its light off
+static const uint32_t CLICK_GAP = 350, HOLD = 2000;   // presses closer together than this count as one go; longer is a hold
 static const uint32_t SETUP_CODE = 60000;             // the add-a-phone code gives way to the clip after this
 static const uint32_t SITE_CODE = 45000;              // and the website code after this
 static const uint32_t SETUP_LIMIT = 10 * 60000;       // the setup Wi-Fi turns itself off after this, to save the battery
@@ -24,6 +29,11 @@ static const uint32_t PIECE = 512 * 1024;             // clips fetched ahead of 
 static const int MAX_PHONES = 6;
 
 struct Phone { char name[33]; char pass[65]; };
+
+// The longest each half has gone without coming round, for "info": a half that got stuck shows up here.
+enum Half { SCREEN, NETWORK };
+static volatile uint32_t beat[2], longest[2];
+static void alive(Half h) { uint32_t t = millis(); if (beat[h] && t - beat[h] > longest[h]) longest[h] = t - beat[h]; beat[h] = t; }
 
 static Screen lcd;
 static ScreenConfig sc;
@@ -37,7 +47,8 @@ static const char *volatile noteA = "", *volatile noteB = "", *volatile toastTex
 static volatile int noteSeq = 0, toastSeq = 0, switches = 0;
 static Phone phones[MAX_PHONES];
 static volatile int phoneCount = 0;
-static String site, deviceId, deviceKey, apName, apPass;
+static String site, deviceId, apName, apPass;
+static char deviceKey[33] = "";                       // fixed size: it can change while the code is being drawn
 static char pick[17] = ""; static int pickRev = -1;   // a switch made here, for the website to hear about
 static int libraryRev = -1;
 
@@ -98,7 +109,7 @@ static void hello() {
   }
   lcd.fillArc(w / 2, h * 11 / 20, w / 9, w / 9 - 6, 20, 160, TFT_BLACK);
   lcd.setTextColor(TFT_BLACK, lcd.color565(255, 95, 196)); lcd.setTextDatum(textdatum_t::middle_center); lcd.setFont(&fonts::Font2);
-  lcd.drawString("press the button", w / 2, h * 9 / 10);
+  lcd.drawString("press switch 2", w / 2, h * 9 / 10);
   lcd.endWrite();
   step++; due = millis() + (blink ? 140 : 600);
 }
@@ -113,7 +124,7 @@ static void player() {
   int n = running(noteUntil) ? 4 : setupMode && (code || !clip) ? 1 : showCode && !setupMode ? 2 : !clip ? 3 : 0;
   int seen = n == 4 ? 100 + noteSeq : n;
   if (seen != notice) {
-    notice = seen; still = false; frame = 0; band = false;
+    notice = seen; still = false; frame = 0; band = false; if (lcdOk) lcd.clearClipRect();   // the code needs the whole screen
     if (n == 1) message("Scan to add your phone", apName.c_str(), "WIFI:T:WPA;S:" + apName + ";P:" + apPass + ";;");
     if (n == 2) message("Scan to open the page", "", codeUrl());
     if (n == 4) message(noteA, noteB, "");
@@ -176,10 +187,24 @@ static Want want;                                     // what the website said l
 static String auth() { return "Bearer " + deviceId + "." + deviceKey; }
 static void copyId(char *to, cJSON *j) { to[0] = 0; if (cJSON_IsString(j) && strlen(j->valuestring) == 16) strcpy(to, j->valuestring); }
 
+// After a reset the page code changes too, as soon as the website can be told. Until then the old one keeps working, so
+// the keychain can never lock itself out.
+static void useNextKey() {
+  strlcpy(deviceKey, prefs.getString("next").c_str(), sizeof deviceKey);
+  prefs.putString("key", deviceKey); prefs.remove("next"); Serial.println("[net] the page has a new code");
+}
+static void changeKey() {
+  static uint32_t again = 0;
+  if ((again && !past(again)) || !prefs.isKey("next")) return;
+  String body = "{\"key\":\"" + prefs.getString("next") + "\"}";
+  if (site_.ask(site + "/api/key", auth(), body.c_str(), 200, nullptr) == 200) useNextKey(); else again = (millis() + 600000) | 1;
+}
+
 static bool askSite(Want &w) {
   static char body[900], reply[4096];
-  int n = snprintf(body, sizeof body, "{\"w\":%d,\"h\":%d,\"round\":%s,\"playing\":\"%s\",", lcdOk ? lcd.width() : sc.w, lcdOk ? lcd.height() : sc.h, sc.round ? "true" : "false", playId);
-  { Hold h;
+  int n;
+  { Hold h;                                           // a button press may be changing these right now
+    n = snprintf(body, sizeof body, "{\"w\":%d,\"h\":%d,\"round\":%s,\"playing\":\"%s\",", lcdOk ? lcd.width() : sc.w, lcdOk ? lcd.height() : sc.h, sc.round ? "true" : "false", playId);
     if (pick[0]) n += snprintf(body + n, sizeof body - n, "\"pick\":\"%s\",\"rev\":%d,", pick, pickRev);
     n += snprintf(body + n, sizeof body - n, "\"have\":[");
     const char *comma = "";
@@ -187,6 +212,7 @@ static bool askSite(Want &w) {
     snprintf(body + n, sizeof body - n, "]}"); }
   int got = 0;
   int code = site_.ask(site + "/api/sync", auth(), body, 200, [&](const uint8_t *d, int len) { if (got + len >= (int)sizeof reply) return false; memcpy(reply + got, d, len); got += len; return true; });
+  if (code == 403 && prefs.isKey("next")) { useNextKey(); return false; }   // it did change, but we never got to hear so
   if (code != 200) { if (code) Serial.printf("[net] website said %d\n", code); else Serial.println("[net] website not reachable"); return false; }
   reply[got] = 0;
   cJSON *j = cJSON_Parse(reply); if (!j) return false;
@@ -331,6 +357,7 @@ static void network(void *) {
   uint32_t setupAt = 0, askedAt = 0, lookHard = millis() + LOOK_HARD, nextLook = 0, nextAsk = 0, patience = LOOK_ASKED;
   int refused = 0, misses = 0; bool person = false, added = false;
   for (;;) {
+    alive(NETWORK);
     if (setupMode) {
       dns.processNextRequest(); web.handleClient();
       if (phoneAdded) { endSetup(); person = false; added = asked = true; patience = LOOK_ADDED; note("Phone added", "Now turn on its hotspot", LOOK_ADDED); }
@@ -354,7 +381,7 @@ static void network(void *) {
       }
       if (person && (refused >= 3 || millis() - askedAt > patience)) {
         noteUntil = 0;
-        if (refused >= 3) note("Wrong password?", "Press 3x, then 3x again"); else toast("no hotspot. clips still play", 4000);
+        if (refused >= 3) note("Wrong password?", "Hold switch 2, then again"); else toast("no hotspot. clips still play", 4000);
         person = added = asked = false; patience = LOOK_ASKED;
       }
       if (!person) tidy();
@@ -364,7 +391,7 @@ static void network(void *) {
     if (past(nextAsk) || tellSite) {
       tellSite = false;
       bool changed, ok = syncOnce(changed);
-      if (ok) misses = 0; else misses++;
+      if (ok) { misses = 0; changeKey(); } else misses++;
       if (person && (ok || misses >= 3)) {
         noteUntil = 0;
         if (added && ok) { showCode = true; startTimer(codeUntil, SITE_CODE); }      // straight on to the website
@@ -379,7 +406,7 @@ static void network(void *) {
   }
 }
 
-// ---------------------------------------------------------------- buttons, USB commands, start-up
+// ---------------------------------------------------------------- switches, USB commands, start-up
 
 static void reconnect() { asked = true; toast(online ? "checking for new clips..." : "looking for your phone...", LOOK_ASKED + 5000); }
 
@@ -393,48 +420,119 @@ static void swap() {
   switches = switches + 1; tellSite = true; strcpy(pick, id); pickRev = libraryRev; prefs.putString("pick", pick);
   toast(!strcmp(id, favId) ? "your favorite" : "back to the last one", 1500);
 }
+// The page's code. Again while it shows: the code for adding a phone.
+static void codes() {
+  noteUntil = 0;
+  if (setupMode) { if (running(codeUntil)) closeSetup = true; else startTimer(codeUntil, SETUP_CODE); }
+  else if (showCode || !phoneCount || !site.length()) { showCode = false; codeUntil = 0; wantSetup = true; }
+  else { showCode = true; startTimer(codeUntil, SITE_CODE); }
+}
 static void presses(int n) {
   noteUntil = 0;
-  Serial.printf("[button] %d\n", n);
-  if (n >= 3 || !phoneCount || !site.length()) {      // codes: the website first, then adding another phone
-    if (setupMode) { if (running(codeUntil)) closeSetup = true; else startTimer(codeUntil, SETUP_CODE); }
-    else if (showCode || !phoneCount || !site.length()) { showCode = false; codeUntil = 0; wantSetup = true; }
-    else { showCode = true; startTimer(codeUntil, SITE_CODE); }
-  } else if (setupMode) closeSetup = true;
+  Serial.printf("[switch] 2, %d\n", n);
+  if (n >= 3 || !phoneCount || !site.length()) codes();
+  else if (setupMode) closeSetup = true;
   else if (running(codeUntil)) { codeUntil = 0; showCode = false; }
   else if (n == 2) swap();
   else reconnect();
 }
-static void restart() { prefs.putBool("again", true); Serial.println("[button] restarting"); delay(100); ESP.restart(); }
-static void buttons() {
-  static uint32_t since = 0, last = 0; static bool was = false, held = false; static int count = 0;
-  bool down = false; for (int b : BUTTONS) down |= !digitalRead(b);
-  uint32_t t = millis();
-  if (down != was && t - since > 25) {
-    was = down; since = t;
-    if (!down && held) restart();                     // only after letting go: the BOOT button means something else during a restart
-    if (!down) { count++; last = t; }
+static void restart() { prefs.putBool("again", true); Serial.println("[switch] both, restarting"); delay(100); ESP.restart(); }
+
+static uint32_t pushed[2] = {0, 0}, testWake = 0;     // for testing: a switch pressed over USB, until this time
+static void push(int which, uint32_t ms) {            // pulls the pin down from inside, just like the switch does from outside
+  for (int k = 0; k < 2; k++) if (which & (1 << k)) { pinMode(k ? SWITCH_2 : SWITCH_1, INPUT_PULLDOWN); pushed[k] = (millis() + ms) | 1; }
+  testWake = 8000;                                    // and nobody may be there to wake it up again
+}
+static void letGo() { for (int k = 0; k < 2; k++) if (pushed[k] && past(pushed[k])) { pushed[k] = 0; pinMode(k ? SWITCH_2 : SWITCH_1, INPUT_PULLUP); } }
+
+// Sleep and power off are the same to the battery: only the part of the chip that watches switch 1 stays on. Coming back
+// is a fresh start, and the clip comes from the shelf, so it is there in about a second.
+static void goToSleep(bool off = false, uint32_t wakeAfter = 0) {
+  Serial.println(off ? "[switch] 1 held, power off" : "[switch] 1, going to sleep");
+  if (lcdOk) {
+    lcd.clearClipRect(); message(off ? "Power off" : "Good night", off ? "Press switch 1 to turn on" : "Press switch 1 to wake me", "");
+    delay(700); lcd.fillScreen(TFT_BLACK); lcd.sleep();
   }
-  if (down && was && !held && t - since > HOLD) { held = true; count = 0; toast("let go to restart", 60000); }
-  if (!down && !was && count && t - last > CLICK_GAP) { int n = count; count = 0; presses(n); }
+  for (int i = 0; i < 6000 && !digitalRead(SWITCH_1); i++) { delay(10); letGo(); }   // still down would start it straight away
+  delay(50);
+  xSemaphoreTakeRecursive(shelfLock, pdMS_TO_TICKS(1000));                 // not in the middle of saving something
+  esp_wifi_stop();
+  if (sc.bl >= 0) { gpio_hold_en((gpio_num_t)sc.bl); gpio_deep_sleep_hold_en(); }   // keeps the light off
+  rtc_gpio_pullup_en((gpio_num_t)SWITCH_1); rtc_gpio_pulldown_dis((gpio_num_t)SWITCH_1);
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)SWITCH_1, 0);
+  if (wakeAfter) esp_sleep_enable_timer_wakeup(wakeAfter * 1000ULL);
+  esp_deep_sleep_start();
 }
 
+// A press counts on letting go, a hold as soon as it is long enough. Restarting waits for letting go, because BOOT means
+// something else while it starts.
+//   switch 1: sleep, held for power off     switch 2: check for new clips, twice for the favorite, held for the code
+//   both held: restart
+static void readSwitches() {
+  static int now = -1, raw = 0, seen = 0, clicks = 0; static uint32_t since = 0, began = 0, last = 0; static bool held = false;
+  uint32_t t = millis();
+  letGo();
+  int r = (digitalRead(SWITCH_1) ? 0 : 1) | (digitalRead(SWITCH_2) && digitalRead(BOOT) ? 0 : 2);
+  if (r != raw) { raw = r; since = t; }
+  if (t - since > 25 && r != now) {
+    if (now < 0) { if (!r) now = 0; return; }         // down since it started, like the press that woke it up: not meant for us
+    if (!now) { began = t; seen = 0; held = false; }
+    if ((seen | r) == 3 && seen != 3) { began = t; held = false; }
+    seen |= r; now = r;
+    if (!now) {
+      if (seen == 3) { if (held) restart(); clicks = 0; }
+      else if (seen == 1) goToSleep(false, testWake);
+      else if (!held) { clicks++; last = t; }
+    }
+  }
+  if (now > 0 && now == seen && !held && t - began > HOLD) {
+    held = true; clicks = 0;
+    if (now == 1) goToSleep(true, testWake);
+    else if (now == 2) { Serial.println("[switch] 2, held"); codes(); }
+    else toast("let go to restart", 60000);
+  }
+  if (!now && clicks && t - last > CLICK_GAP) { int n = clicks; clicks = 0; presses(n); }
+}
 static void info() {
   Serial.printf("[info] id=%s site=%s phones=%d screen=%s %dx%d %s\n", deviceId.c_str(), site.length() ? site.c_str() : "(not set)",
                 phoneCount, sc.driver, sc.w, sc.h, lcdOk ? "running" : "not running");
   Hold h; bool used[256]; usedBlocks(used); int saved = 0, spare = 0; for (auto &s : shelf) saved += s.c.id[0] && s.done == s.c.size; for (int b = 0; b < blockCount; b++) spare += !used[b];
   Serial.printf("[info] %s, playing=%s favorite=%s last=%s, %d clips saved, %d of %d blocks free, connections=%u, free ram %u, free psram %u\n", online ? "online" : "offline",
                 playId[0] ? playId : "nothing", favId[0] ? favId : "none", lastId[0] ? lastId : "none", saved, spare, blockCount, site_.opened, ESP.getFreeHeap(), ESP.getFreePsram());
+  Serial.printf("[info] up %lu s, last restart reason %d, longest pause: screen %lu ms, network %lu ms\n", millis() / 1000, esp_reset_reason(), longest[SCREEN], longest[NETWORK]);
+}
+// For finding out how a switch was wired: which free pins are joined to GND or to 3V3 at this moment.
+static void pins() {
+  static const int8_t GPIO[] = {1, 2, 3, 4, 5, 6, 43, 44, 7, 8, 9};      // D0 to D10 on the XIAO
+  String said;
+  for (int d = 0; d < 11; d++) {
+    int g = GPIO[d]; bool screen = false, button = g == SWITCH_1 || g == SWITCH_2;
+    for (int p : {(int)sc.sck, (int)sc.mosi, (int)sc.dc, (int)sc.cs, (int)sc.rst, (int)sc.bl}) screen |= p == g;
+    if (screen) continue;
+    pinMode(g, INPUT_PULLUP); delay(1); bool up = digitalRead(g);
+    pinMode(g, INPUT_PULLDOWN); delay(1); bool down = digitalRead(g);
+    pinMode(g, button ? INPUT_PULLUP : INPUT);
+    said += " D" + String(d) + (!up ? "=GND" : down ? "=3V3" : "=open");
+  }
+  Serial.printf("[pins]%s\n", said.c_str());
 }
 static void command(String s) {
   s.trim();
   if (s == "info") info();
+  else if (s == "pins") pins();
   else if (s == "press") presses(1);
   else if (s == "press 2") presses(2);
   else if (s == "press 3") presses(3);
+  else if (s == "code") codes();
   else if (s == "hold") restart();
+  else if (s == "sleep") goToSleep();
+  else if (s.startsWith("sleep ")) goToSleep(false, s.substring(6).toInt() * 1000);
+  else if (s == "off") goToSleep(true);
+  else if (s.startsWith("push ")) push(s.substring(5).toInt(), s.substring(7).toInt());
   else if (s.startsWith("away ")) { awayUntil = (millis() + s.substring(5).toInt() * 1000) | 1; Serial.println("[usb] pretending there is no hotspot"); }
   else if (s == "forget phones") { prefs.remove("phones"); ESP.restart(); }
+  else if (s == "reset everything") { prefs.putBool("wipe", true); Serial.println("[usb] erasing everything"); delay(100); ESP.restart(); }
   else if (s.startsWith("site ")) { site = s.substring(5); site.trim(); prefs.putString("site", site); site_.close(); asked = true; info(); }
   else if (s.startsWith("screen ")) {
     // screen <driver> <w> <h> <round> <sck> <mosi> <dc> <cs> <rst> <bl> <invert> <bgr> <rotation> <offx> <offy> <mhz>   (GPIO numbers, -1 = not wired)
@@ -443,29 +541,48 @@ static void command(String s) {
     if (n != 16 || (strcmp(c.driver, "none") && !Screen::known(c.driver))) { Serial.println("[screen] not understood"); return; }
     c.w = v[0]; c.h = v[1]; c.round = v[2]; c.sck = v[3]; c.mosi = v[4]; c.dc = v[5]; c.cs = v[6]; c.rst = v[7]; c.bl = v[8]; c.invert = v[9]; c.bgr = v[10]; c.rotation = v[11]; c.offx = v[12]; c.offy = v[13]; c.mhz = v[14];
     prefs.putBytes("screen", &c, sizeof c); Serial.println("[screen] saved, restarting"); delay(200); ESP.restart();
-  } else if (s.length()) Serial.println("[usb] commands: info, press, press 2, press 3, hold, away <seconds>, forget phones, site <address>, screen <...>");
+  } else if (s.length()) Serial.println("[usb] commands: info, pins, press, press 2, code, hold, sleep <seconds>, off, push <1, 2 or 3 for both> <ms>, away <seconds>, forget phones, reset everything, site <address>, screen <...>");
 }
 
 #ifdef SELFTEST
 #include "../test/selftest.h"
 #endif
 
+static String secret(int bytes) {
+  WiFi.mode(WIFI_STA);                                // the hardware random numbers are only truly random with the radio on
+  uint8_t r[16]; esp_fill_random(r, sizeof r); char k[33];
+  for (int i = 0; i < bytes; i++) sprintf(k + i * 2, "%02x", r[i]);
+  WiFi.mode(WIFI_OFF); return k;
+}
+// Back to how it was when new, apart from how the screen is wired. Runs before anything else has started. If the power
+// goes halfway it starts over, because "wipe" is the last thing to go.
+static void wipe() {
+  message("Starting fresh...", "Keep the power on", "");
+  const esp_partition_t *clips = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, nullptr);
+  bool ok = clips && esp_partition_erase_range(clips, 0, clips->size) == ESP_OK;
+  for (int i = 0; i < MAX_SAVED; i++) { char k[4]; snprintf(k, sizeof k, "c%d", i); if (prefs.isKey(k)) prefs.remove(k); }
+  for (const char *k : {"phones", "play", "last", "fav", "pick", "rev", "again"}) if (prefs.isKey(k)) prefs.remove(k);
+  prefs.putString("ap", secret(5)); prefs.putString("next", secret(16));
+  if (ok) prefs.remove("wipe");
+  Serial.printf("[start] wiped, %s\n", ok ? "ok" : "but the clips could not be erased");
+}
+
 void setup() {
-  Serial.begin(115200); Serial.setTxTimeoutMs(0);     // never wait for a computer that is not there
-  for (int b : BUTTONS) pinMode(b, INPUT_PULLUP);
+  // Messages for a computer must never hold up the keychain. Not 0: the USB code counts this down before checking it, so
+  // 0 means about 49 days, and whoever was printing froze once a computer had stopped listening.
+  Serial.setTxBufferSize(1024); Serial.begin(115200); Serial.setTxTimeoutMs(5);
+  rtc_gpio_deinit((gpio_num_t)SWITCH_1);              // it was lent to the part that stays awake
+  for (int b : {SWITCH_1, SWITCH_2, BOOT}) pinMode(b, INPUT_PULLUP);
   prefs.begin("keychain");
   uint64_t mac = ESP.getEfuseMac(); uint8_t *b = (uint8_t *)&mac; char id[13];
   snprintf(id, sizeof id, "%02x%02x%02x%02x%02x%02x", b[0], b[1], b[2], b[3], b[4], b[5]); deviceId = id;
-  if (!prefs.isKey("key")) {
-    WiFi.mode(WIFI_STA);                              // the hardware random numbers are only truly random with the radio on
-    uint8_t r[21]; esp_fill_random(r, sizeof r); char k[33], p[11];
-    for (int i = 0; i < 16; i++) sprintf(k + i * 2, "%02x", r[i]);
-    for (int i = 0; i < 5; i++) sprintf(p + i * 2, "%02x", r[16 + i]);
-    prefs.putString("key", k); prefs.putString("ap", p); WiFi.mode(WIFI_OFF);
-  }
-  deviceKey = prefs.getString("key"); apPass = prefs.getString("ap"); site = prefs.getString("site", SITE_URL);
+  if (!prefs.isKey("key")) { prefs.putString("ap", secret(5)); prefs.putString("key", secret(16)); }
   if (prefs.getBytesLength("screen") == sizeof sc) prefs.getBytes("screen", &sc, sizeof sc);
+  if (sc.bl < 0 && sc.sck != LIGHT && sc.mosi != LIGHT && sc.dc != LIGHT && sc.cs != LIGHT && sc.rst != LIGHT) sc.bl = LIGHT;   // harmless if nothing is wired there
+  if (sc.bl >= 0) { gpio_hold_dis((gpio_num_t)sc.bl); gpio_deep_sleep_hold_dis(); }
   lcdOk = sc.driver[0] && strcmp(sc.driver, "none") && lcd.start(sc);
+  if (prefs.getBool("wipe", false)) wipe();
+  strlcpy(deviceKey, prefs.getString("key").c_str(), sizeof deviceKey); apPass = prefs.getString("ap"); site = prefs.getString("site", SITE_URL);
 #ifdef SELFTEST
   prefs.end(); prefs.begin("selftest"); prefs.clear();   // real phones and settings are left alone
 #endif
@@ -480,7 +597,8 @@ void setup() {
   xTaskCreatePinnedToCore(network, "network", 16384, nullptr, 1, nullptr, 0);
 }
 void loop() {
+  alive(SCREEN);
   static String line;
   while (Serial.available()) { char c = Serial.read(); if (c == '\n' || c == '\r') { command(line); line = ""; } else if (line.length() < 200) line += c; }
-  buttons(); player();
+  readSwitches(); player();
 }

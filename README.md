@@ -29,6 +29,8 @@ A page for putting GIFs, photos, and short videos on an ESP32 keychain screen.
 - Storage: a private Vercel Blob store connected to this project. Local runs use a temporary folder.
 - `KEYCHAIN_IDS`: the keychains allowed to use it, separated by commas. Others are refused.
 - Tests: `npm test`.
+- Firmware: `firmware`, a PlatformIO project for the Seeed XIAO ESP32-S3 with a 240x240 ST7789 screen. Build and load it with `pio run -e keychain -t upload` from that folder. The `selftest` build erases saved phones and clips.
+- Wiring: SCL to D8, SDA to D10, DC to D3, CS to D1, RST to D0, VCC to 3V3, GND to GND.
 
 ## Current Links
 

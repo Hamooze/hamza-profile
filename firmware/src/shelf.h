@@ -124,14 +124,17 @@ static int makeRoom(const Clip *list, int n, int at) {
 }
 
 // Adds the next bytes of a download. Progress is saved after every full block, so it
-// survives a flat battery. The block it was in the middle of is then wiped and started again.
+// survives a flat battery. The block it was in the middle of is then wiped and started again. Goes through the chip's own
+// memory, because saving straight from the PSRAM is several times slower.
 static bool append(int i, const uint8_t *data, uint32_t len) {
+  static uint8_t quick[8192];
   Saved &s = shelf[i];
   while (len) {
-    uint32_t in = s.done % BLOCK, n = min(len, BLOCK - in), base = s.block[s.done / BLOCK] * BLOCK;
+    uint32_t in = s.done % BLOCK, n = min(min(len, BLOCK - in), (uint32_t)sizeof quick), base = s.block[s.done / BLOCK] * BLOCK;
     if (!in && !isBlank(base / BLOCK) && esp_partition_erase_range(flash, base, BLOCK) != ESP_OK) return false;
-    if (esp_partition_write(flash, base + in, data, n) != ESP_OK) return false;
-    s.crcSoFar = crc32_le(s.crcSoFar, data, n); s.done += n; data += n; len -= n;
+    memcpy(quick, data, n);
+    if (esp_partition_write(flash, base + in, quick, n) != ESP_OK) return false;
+    s.crcSoFar = crc32_le(s.crcSoFar, quick, n); s.done += n; data += n; len -= n;
     if (s.done % BLOCK == 0) saveEntry(i);
   }
   return true;

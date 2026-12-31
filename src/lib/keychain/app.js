@@ -239,7 +239,7 @@ export function createApp(store, { now = Date.now, allow = () => true, devices =
       return json({
         serial, name,
         clip: list.find((c) => c.id === on) ?? null,   // for keychains that have not been updated yet
-        play: on, favorite, rev, clips: list, order: clips.map((c) => c.id), poll: now() - opened(open) < PAGE_OPEN ? 2 : 15, hi: open?.hi,
+        play: on, favorite, rev, clips: list, order: clips.map((c) => c.id), poll: now() - opened(open) < PAGE_OPEN ? 1 : 15, hi: open?.hi,
       });
     },
 

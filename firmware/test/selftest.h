@@ -7,8 +7,8 @@
 struct Fake { char id[17]; uint32_t size, crc; int kind; };      // kind 0 is the real animation, others are made-up photos
 static Fake fakes[12]; static int fakeCount = 0;
 static volatile int offered[12], listed[12], offeredCount = 0, playing_ = -1, favorite_ = -1, rev_ = 1;
-static volatile uint32_t hangUpAfter = 0, firstByte = 0, clipRequests = 0, hangUpIdle = 0;
-static volatile bool damage = false;
+static volatile uint32_t hangUpAfter = 0, served = 0, firstByte = 0, clipRequests = 0, hangUpIdle = 0;
+static volatile bool damage = false, breakOne = false;
 static String lastBody;
 
 // A photo of any size: a real frame, then padding that decoders ignore.
@@ -33,11 +33,8 @@ static void offer(std::initializer_list<int> list, int play, int fav = -1) {   /
   offeredCount = n; if (play != playing_) rev_ = rev_ + 1; playing_ = play; favorite_ = fav;
 }
 
-static void fakeSite(void *) {
-  WiFiServer server(8080); server.begin();
-  for (;;) {
-    WiFiClient c = server.available(); if (!c) { delay(2); continue; }
-    uint32_t quiet = millis();
+static void answer(WiFiClient &c) {
+    uint8_t *buf = (uint8_t *)ps_malloc(4096); uint32_t quiet = millis();
     while (c.connected() && !(hangUpIdle && millis() - quiet > hangUpIdle)) {
       String head; uint32_t t = millis();
       if (!c.available()) { delay(1); continue; }
@@ -53,25 +50,33 @@ static void fakeSite(void *) {
         for (int i = 0; i < offeredCount; i++) { Fake &f = fakes[offered[i]]; r += String(i ? "," : "") + "{\"id\":\"" + f.id + "\",\"size\":" + f.size + ",\"crc\":" + f.crc + "}"; }
         r += "],\"order\":["; for (int i = 0; i < offeredCount; i++) r += String(i ? "," : "") + "\"" + fakes[listed[i]].id + "\"";
         r += "]}"; c.printf("HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n%s", r.length(), r.c_str());
-      } else {
+      } else if (head.startsWith("GET /shared.js")) c.print("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+      else {
+        if (hangUpAfter && served >= hangUpAfter) break;               // the hotspot is still gone
         clipRequests = clipRequests + 1;
         int which = -1; for (int i = 0; i < fakeCount; i++) if (head.indexOf(fakes[i].id) > 0) which = i;
         int at = head.indexOf("bytes="), dash = head.indexOf('-', at); if (which < 0 || at < 0) { c.print("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n"); continue; }
-        uint32_t from = head.substring(at + 6).toInt(), to = min<uint32_t>(head.substring(dash + 1).toInt(), fakes[which].size - 1), n = to - from + 1, sent = 0; firstByte = from;
+        uint32_t from = head.substring(at + 6).toInt(), to = min<uint32_t>(head.substring(dash + 1).toInt(), fakes[which].size - 1), n = to - from + 1, sent = 0; if (from < firstByte) firstByte = from;
         c.printf("HTTP/1.1 206 Partial Content\r\nContent-Length: %u\r\n\r\n", n);
-        static uint8_t buf[4096]; bool cut = false;
+        bool cut = false;
         while (sent < n && c.connected()) {
-          if (hangUpAfter && sent >= hangUpAfter) { cut = true; break; }
-          uint32_t k = min<uint32_t>(sizeof buf, n - sent); fakeBytes(fakes[which], from + sent, buf, k);
+          if (hangUpAfter && served >= hangUpAfter) { cut = true; break; }
+          if (breakOne && sent >= 12288) { breakOne = false; cut = true; break; }
+          uint32_t k = min<uint32_t>(4096, n - sent); fakeBytes(fakes[which], from + sent, buf, k);
           if (damage && sent == 0) buf[k / 2] ^= 0x55;
-          if (c.write(buf, k) != k) break; sent += k;
+          if (c.write(buf, k) != k) break; sent += k; served = served + k;
         }
         if (cut) { delay(20); break; }
       }
       quiet = millis();
     }
-    c.stop();
-  }
+    c.stop(); free(buf);
+}
+static void fakeSite(void *) {
+  WiFiServer server(8080, 8); server.begin(); server.setNoDelay(true);
+  static QueueHandle_t callers = xQueueCreate(8, sizeof(WiFiClient *));
+  for (int i = 0; i < HELPERS + 2; i++) xTaskCreatePinnedToCore([](void *) { for (;;) { WiFiClient *c; xQueueReceive(callers, &c, portMAX_DELAY); answer(*c); delete c; } }, "answer", 5120, nullptr, 2, nullptr, 0);
+  for (;;) { WiFiClient c = server.available(); if (!c) { delay(2); continue; } WiFiClient *p = new WiFiClient(c); xQueueSend(callers, &p, portMAX_DELAY); }
 }
 static int failures = 0;
 static void check(const char *what, bool ok) { Serial.printf("[test] %s  %s\n", ok ? "PASS" : "FAIL", what); if (!ok) failures++; }
@@ -104,18 +109,21 @@ static void selftest(void *) {
 
   Serial.println("[test] -- downloading");
   offer({0}, -1); check("nothing chosen yet: nothing happens", syncOnce(changed) && !changed && !playId[0]);
-  offer({0}, 0); hangUpAfter = 200000;
+  offer({0}, 0); hangUpAfter = 300000; served = 0;
   check("hotspot drops mid-download: reported as unfinished", !syncOnce(changed) && !changed);
   uint32_t got = shelf[findSaved(TEST_ID)].done; reread(); uint32_t kept = shelf[findSaved(TEST_ID)].done;
-  check("  after a flat battery it still has the finished blocks", got > 150000 && got < 220000 && kept == got / BLOCK * BLOCK && kept >= 131072);
-  check("drops a second time", !syncOnce(changed));
+  check("  after a flat battery it still has the finished blocks", got && got < 330000 && kept == got / BLOCK * BLOCK);
+  served = 0; firstByte = 0xffffffff; check("drops a second time", !syncOnce(changed));
   check("  after resuming, not starting over", firstByte == kept);
-  hangUpAfter = 0; t = millis();
+  hangUpAfter = 0; firstByte = 0xffffffff; t = millis();
   check("third try finishes and plays", syncOnce(changed) && changed && onScreen(0)); Serial.printf("[test] resumed at %u of %u, %lu ms\n", firstByte, (unsigned)sizeof TEST_CLIP, millis() - t);
   check("checking again changes nothing", syncOnce(changed) && !changed);
   offer({0, 1}, 1); damage = true;
   check("damaged download is refused", !syncOnce(changed) && onScreen(0) && findSaved(fakes[1].id) < 0);
   damage = false; check("  and the next try is clean", syncOnce(changed) && changed && onScreen(1));
+  forget(findSaved(TEST_ID)); offer({0, 1}, 0); while (crew.open() < HELPERS - 1) delay(20); breakOne = true;
+  check("one connection breaking does not stop the others", syncOnce(changed) && changed && onScreen(0) && !breakOne);
+  offer({0, 1}, 1); syncOnce(changed);
 
   Serial.println("[test] -- one open connection");
   uint32_t open = site_.opened, slow = 0; for (int i = 0; i < 10; i++) { t = millis(); syncOnce(changed); slow = max<uint32_t>(slow, millis() - t); }

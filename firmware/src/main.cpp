@@ -11,6 +11,7 @@
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
 #include <esp_wifi.h>
+#include "crew.h"
 #include "link.h"
 #include "screen.h"
 #include "shelf.h"
@@ -243,6 +244,10 @@ static void player() {
 // ---------------------------------------------------------------- talking to the website
 
 static Link site_;
+static Crew crew;                                     // for downloads
+#ifndef HELPERS
+#define HELPERS 8
+#endif
 struct Want { Clip list[MAX_LIST]; int n = 0, rev = -1, poll = 15; char play[17] = "", fav[17] = ""; };
 static Want want;                                     // what the website said last
 
@@ -262,6 +267,7 @@ static void changeKey() {
   if (site_.ask(site + "/api/key", auth(), body.c_str(), 200, nullptr) == 200) useNextKey(); else again = (millis() + 600000) | 1;
 }
 
+static bool pageOpen = false;                         // on some phone, so a clip may be on its way
 static bool askSite(Want &w) {
   static char body[900], reply[4096];
   int n;
@@ -286,6 +292,8 @@ static bool askSite(Want &w) {
     if (now && showCode) { closeCode(); toast(any({"hi new phone!", "new phone, who dis?", "besties now!"}), 4000); }
   }
   if (cJSON *p = cJSON_GetObjectItem(j, "poll")) w.poll = constrain(p->valueint, 1, 600);
+  crew.ready(site + "/shared.js", (w.poll + 45) * 1000);
+  pageOpen = w.poll < 10;
   cJSON *c; cJSON_ArrayForEach(c, cJSON_GetObjectItem(j, "clips")) {
     cJSON *size = cJSON_GetObjectItem(c, "size"), *crc = cJSON_GetObjectItem(c, "crc");
     if (w.n == MAX_LIST) break;
@@ -319,6 +327,10 @@ static bool getCode() {
   cJSON_Delete(j); return ok;
 }
 
+// To save the battery, the radio naps whenever it has a moment. It would do that at every round trip of a download, and then
+// each takes half as long again.
+static void stayAwake(bool yes) { if ((WiFi.getSleep() == WIFI_PS_NONE) != yes) WiFi.setSleep(!yes); }
+
 // Fetches list[at], or the next piece of it. What has arrived is kept, so it carries on after a dropout.
 enum Fetch { FAILED, PART, DONE, NO_ROOM };
 static Fetch fetch(const Want &w, int at, bool all) {
@@ -327,9 +339,9 @@ static Fetch fetch(const Want &w, int at, bool all) {
   if (i >= 0 && shelf[i].done == c.size) return DONE;
   if (i < 0 && (i = makeRoom(w.list, w.n, at)) < 0) return NO_ROOM;
   Saved &s = shelf[i];
-  uint32_t from = s.done, to = all ? c.size : min(c.size, from + PIECE), t = millis();
-  char range[40]; snprintf(range, sizeof range, "bytes=%u-%u", from, to - 1);
-  int code = site_.ask(site + "/api/clip?id=" + c.id, auth(), nullptr, 206, [&](const uint8_t *d, int len) { return s.done + len <= c.size && append(i, d, len); }, range);
+  uint32_t from = s.done, upTo = from, to = all ? c.size : min(c.size, from + PIECE), t = millis();
+  stayAwake(true);
+  int code = crew.get(site + "/api/clip?id=" + c.id, auth(), upTo, to, [&](const uint8_t *d, uint32_t len) { return s.done + len <= c.size && append(i, d, len); });
   if (code == 404 || code == 416) { Hold h; forget(i); return FAILED; }
   Serial.printf("[net] %s: %u to %u of %u, %lu ms\n", c.id, from, s.done, c.size, millis() - t);
   if (s.done < c.size) return s.done == to ? PART : FAILED;
@@ -453,13 +465,13 @@ static void network(void *) {
       else if (closeSetup || (millis() - setupAt > SETUP_LIMIT && !WiFi.softAPgetStationNum())) { endSetup(); lookHard = millis() + LOOK_HARD; }
       delay(5); continue;
     }
-    if (wantSetup) { wantSetup = false; noteUntil = 0; online = false; site_.close(); startSetup(); setupAt = millis(); continue; }
+    if (wantSetup) { wantSetup = false; noteUntil = 0; online = false; site_.close(); crew.rest(); startSetup(); setupAt = millis(); continue; }
     if (!phoneCount || !site.length()) { delay(50); continue; }
     if (asked && !person) { person = true; askedAt = millis(); refused = 0; nextLook = nextAsk = millis(); lookHard = millis() + max(LOOK_HARD, patience); }
 
     if (awayUntil && !past(awayUntil)) { if (WiFi.status() == WL_CONNECTED) WiFi.disconnect(); } else awayUntil = 0;
     if (WiFi.status() != WL_CONNECTED) {
-      if (online) { online = false; site_.close(); lookHard = millis() + LOOK_HARD; nextLook = millis(); Serial.println("[net] hotspot gone, clips keep playing"); }
+      if (online) { online = false; site_.close(); crew.rest(); lookHard = millis() + LOOK_HARD; nextLook = millis(); Serial.println("[net] hotspot gone, clips keep playing"); }
       if (nudge) { nudge = false; if (past(lookHard)) { lookHard = millis() + LOOK_NUDGED; nextLook = millis(); } }
       if (past(nextLook)) {
         Join j = awayUntil ? NONE_NEAR : joinPhone();
@@ -499,7 +511,8 @@ static void network(void *) {
       else delay(500);
       continue;
     }
-    if (!fetchAhead() && !tidy()) delay(30); else delay(5);
+    bool more = fetchAhead(); stayAwake(more || pageOpen);
+    if (!more && !tidy()) delay(30); else delay(5);
   }
 }
 
@@ -667,7 +680,7 @@ static void command(String s) {
   else if (s.startsWith("away ")) { awayUntil = (millis() + s.substring(5).toInt() * 1000) | 1; Serial.println("[usb] pretending there is no hotspot"); }
   else if (s == "forget phones") { prefs.remove("phones"); ESP.restart(); }
   else if (s == "reset everything") { prefs.putBool("wipe", true); Serial.println("[usb] erasing everything"); delay(100); ESP.restart(); }
-  else if (s.startsWith("site ")) { site = s.substring(5); site.trim(); prefs.putString("site", site); site_.close(); asked = true; info(); }
+  else if (s.startsWith("site ")) { site = s.substring(5); site.trim(); prefs.putString("site", site); site_.close(); crew.rest(); asked = true; info(); }
   else if (s.startsWith("screen ")) {
     // screen <driver> <w> <h> <round> <sck> <mosi> <dc> <cs> <rst> <bl> <invert> <bgr> <rotation> <offx> <offy> <mhz>   (GPIO numbers, -1 = not wired)
     ScreenConfig c; int v[15];
@@ -721,7 +734,7 @@ void setup() {
   prefs.end(); prefs.begin("selftest"); prefs.clear();   // real phones and settings are left alone
 #endif
   startSwitches();
-  openShelf(); loadPhones();
+  openShelf(); loadPhones(); crew.start(site_, HELPERS);
   libraryRev = pickRev = prefs.getInt("rev", -1); strlcpy(pick, prefs.getString("pick", "").c_str(), sizeof pick);
   strlcpy(myName, prefs.getString("name", "").c_str(), sizeof myName); strlcpy(mySerial, prefs.getString("serial", "").c_str(), sizeof mySerial);
   if (prefs.getBytesLength("order") == sizeof order) prefs.getBytes("order", order, sizeof order);

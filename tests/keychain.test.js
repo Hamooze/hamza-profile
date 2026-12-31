@@ -160,7 +160,7 @@ test('it still works when the cache forgets everything', async () => {
 test('the keychain looks more often while the page is open', async () => {
   const { clock, call, sync } = setup(); await sync();
   assert.equal((await (await sync()).json()).poll, 15);
-  await call('GET', '/api/state'); assert.equal((await (await sync()).json()).poll, 2);
+  await call('GET', '/api/state'); assert.equal((await (await sync()).json()).poll, 1);
   clock.t += 61000; assert.equal((await (await sync()).json()).poll, 15);
 });
 
@@ -381,7 +381,7 @@ test('two keychains showing a code at once each get their own phone', async () =
 test('the keychain hears that a phone connected, and a reset disconnects every phone', async () => {
   const { call, sync } = setup(); assert.equal((await (await sync()).json()).hi, undefined);
   const { code } = await (await call('POST', '/api/code', { body: '{}' })).json(), { key } = await (await call('POST', '/api/pair', digits(code))).json();
-  const { hi, poll } = await (await sync()).json(); assert.ok(hi); assert.equal(poll, 2);
+  const { hi, poll } = await (await sync()).json(); assert.ok(hi); assert.equal(poll, 1);
   await call('GET', '/api/state', { key }); await call('POST', '/api/upload', { key, body: clip() });
   assert.equal((await (await sync()).json()).hi, hi, 'and only once');
   const fresh = 'aabbccddeeff.' + 'd'.repeat(32);

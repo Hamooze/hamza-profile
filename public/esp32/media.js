@@ -87,9 +87,9 @@ const jpeg = (canvas, q) => new Promise((r) => canvas.toBlob(async (b) => r(new 
 
 export async function makeClip(media, screen, crop, onProgress = () => {}) {
   const c = canvasOf(screen.w, screen.h), ctx = c.getContext('2d', { alpha: false });
-  // Best quality first, but only as long as three clips like it fit on the keychain. Then a little less quality, and only
-  // then every second or third frame.
-  const tries = [[media.kind === 'art' ? 0.9 : 0.82, 1, 2 * MB], [0.7, 1], [0.55, 1], [0.7, 2], [0.5, 2], [0.5, 3], [0.35, 4]];
+  // Better than this looks no different on a screen this small, but takes half as long again to send. Best quality first, as
+  // long as three clips like it fit on the keychain. Then a little less quality, and only then every second or third frame.
+  const tries = [[media.kind === 'art' ? 0.76 : 0.74, 1, 2 * MB], [0.62, 1], [0.5, 1], [0.62, 2], [0.5, 2], [0.5, 3], [0.35, 4]];
   for (const [q, every, most = MAX_CLIP] of tries) {
     const parts = [], times = [];
     let size = 16, over = false;

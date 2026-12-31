@@ -1,5 +1,5 @@
 import { openMedia, makeClip, paint, readClip } from './media.js';
-import { GROUPS, PALETTES, READY, makeReady, paintReady } from './ready.js';
+import { GROUPS, PALETTES, READY, makeReady, paintReady } from './ready.js?v=5';   // browsers keep files for hours, so raise v (and app.js in index.html) when the art changes
 import { BACKS, FONTS, INKS, MOVES, makeText } from './text.js';
 import { Drawing, PENS, STAMPS, TOOLS } from './draw.js';
 import { forgetEverything, sure } from './shared.js';

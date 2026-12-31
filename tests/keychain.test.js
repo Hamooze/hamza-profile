@@ -412,3 +412,65 @@ test('tapping through the clips all day does not write to storage', async () => 
   for (let i = 0; i < 500; i++) { clock.t += 3000; const id = ids[i % 3]; assert.equal((await (await sync({ pick: id, rev, playing: id })).json()).play, id); }
   assert.equal(writes, 0); assert.equal((await (await call('GET', '/api/state')).json()).current, ids[499 % 3]);
 });
+
+// ---- several devices that belong together
+function family() {
+  const clock = { t: 1e12 }, store = memory(), ids = ['aaaaaaaaaa01', 'aaaaaaaaaa02', null], keys = ids.map((id, i) => `${id}.${String(i + 1).repeat(32)}`);
+  const devices = [['001', 'H Key chain', 'keychain'], ['002', 'M Key chain', 'keychain'], ['003', 'M Head clip', 'headclip']].map(([serial, name, kind], i) => ({ serial, name, kind, id: ids[i] }));
+  const app = createApp(store, { now: () => clock.t, devices });
+  const call = async (key, method, path, body) => { const r = await app(new Request('http://x' + path, { method, body, headers: key ? { authorization: `Bearer ${key}` } : {} })); return { status: r.status, ...(await r.json()) }; };
+  const sync = (i, extra = {}) => call(keys[i], 'POST', '/api/sync', JSON.stringify({ w: 240, h: 240, ...extra }));
+  const phone = async (i) => (await call(null, 'POST', '/api/pair', JSON.stringify({ code: (await call(keys[i], 'POST', '/api/code', '{}')).code }))).key;
+  return { clock, keys, call, sync, phone };
+}
+
+test('each device hears its own serial number and name', async () => {
+  const { sync } = family();
+  const h = await sync(0), m = await sync(1);
+  assert.deepEqual([h.serial, h.name, m.serial, m.name], ['001', 'H Key chain', '002', 'M Key chain']);
+});
+
+test('the list says which devices are live, offline or not set up', async () => {
+  const { clock, call, sync, phone } = family(); await sync(0); await sync(1);
+  const p = await phone(0), clipId = (await call(p, 'POST', '/api/upload?on=002&name=Cat', clip())).current;
+  clock.t += 300000; await sync(1, { playing: clipId });
+  const { mine, devices } = await call(p, 'GET', '/api/devices');
+  assert.equal(mine, '001');
+  assert.deepEqual(devices.map((d) => [d.serial, d.name, d.ready, clock.t - d.seen < 100000, d.playing]), [
+    ['001', 'H Key chain', true, false, null], ['002', 'M Key chain', true, true, 'Cat'], ['003', 'M Head clip', false, false, null]]);
+  assert.equal((await call(p, 'GET', '/api/devices?on=002')).mine, '001', 'it stays the one this phone connected to');
+  assert.ok(!JSON.stringify(devices).includes('aaaaaaaaaa'), 'ids stay on the server');
+});
+
+test('a phone of one device can do everything on another, and only there', async () => {
+  const { call, sync, phone } = family(); await sync(0); await sync(1);
+  const p = await phone(0), a = (await call(p, 'POST', '/api/upload?on=002&name=A', clip(240, 240, 3, 1))).current, b = (await call(p, 'POST', '/api/upload?on=002&name=B', clip(240, 240, 3, 2))).current;
+  assert.equal((await call(p, 'POST', `/api/select?on=002&id=${a}`)).current, a);
+  assert.equal((await call(p, 'POST', `/api/favorite?on=002&id=${b}`)).favorite, b);
+  assert.deepEqual((await call(p, 'DELETE', `/api/clip?on=002&id=${b}`)).clips.map((c) => c.name), ['A']);
+  assert.equal((await sync(1)).play, a, 'the other one is told to play it');
+  assert.deepEqual((await sync(0)).clips, [], 'its own one is left alone');
+  assert.deepEqual((await call(p, 'GET', '/api/state')).clips, []);
+});
+
+test('devices off the list, not built or not online yet are refused', async () => {
+  const { call, sync, phone } = family(); await sync(0); const p = await phone(0);
+  const said = async (on) => { const r = await call(p, 'GET', `/api/state?on=${on}`); return [r.status, r.error]; };
+  assert.deepEqual(await said('009'), [404, 'That device is not on the list.']);
+  assert.deepEqual(await said('003'), [404, 'M Head clip is not set up yet.']);
+  assert.deepEqual(await said('002'), [404, 'M Key chain has not been online yet.']);
+  assert.equal((await call('aaaaaaaaaa01.' + 'f'.repeat(32), 'GET', '/api/state?on=001')).status, 403, 'a wrong key opens nothing');
+  assert.equal((await call('bbbbbbbbbbbb.' + 'f'.repeat(32), 'GET', '/api/devices')).status, 404);
+});
+
+test('a keychain that is not on the list cannot reach the ones that are', async () => {
+  const { call, sync } = family(); await sync(0);
+  const stranger = 'bbbbbbbbbbbb.' + '7'.repeat(32); await call(stranger, 'POST', '/api/sync', '{}');
+  assert.equal((await call(stranger, 'GET', '/api/state?on=001')).status, 404);
+  assert.deepEqual((await call(stranger, 'GET', '/api/devices')).devices, []);
+});
+
+test('only the device itself can check in or ask for a code, whatever ?on says', async () => {
+  const { call, sync, phone } = family(); await sync(0); await sync(1); const p = await phone(0);
+  for (const path of ['/api/sync?on=002', '/api/code?on=002', '/api/key?on=002']) assert.equal((await call(p, 'POST', path, '{}')).status, 403, path);
+});

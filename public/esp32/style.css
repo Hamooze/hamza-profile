@@ -20,6 +20,7 @@ main { max-width: 460px; margin: 0 auto; padding: 0 16px calc(110px + env(safe-a
 .stage { display: flex; flex-direction: column; align-items: center; transform-origin: 50% 0; animation: hang 2.4s cubic-bezier(.3,.1,.3,1) both; }
 @keyframes hang { 0% { transform: rotate(8deg); } 25% { transform: rotate(-5deg); } 50% { transform: rotate(3deg); } 75% { transform: rotate(-1.4deg); } 100% { transform: none; } }
 .chain { width: 52px; height: 90px; margin-bottom: -11px; }
+.chain[hidden] + .case { margin-top: 30px; }
 .ring { fill: none; stroke: #efeaf9; stroke-width: 4; }
 .case { position: relative; padding: 13px; border-radius: 40px; background: linear-gradient(150deg, #a5e6ff, #5cabff 50%, #3b78f5); box-shadow: 0 10px 28px var(--shade); }
 .case.round { border-radius: 50%; }
@@ -30,7 +31,7 @@ main { max-width: 460px; margin: 0 auto; padding: 0 16px calc(110px + env(safe-a
 .drawing.case { padding: 8px; border-radius: 22px; }
 .drawing #screen { width: min(82vw, 380px); border-radius: 15px; cursor: crosshair; touch-action: none; }
 /* while drawing, the tools move up next to the screen */
-.sketch .chain, .sketch .now:not(.bad), .sketch .links { display: none; }
+.sketch .chain, .sketch .now:not(.bad), .sketch .links, .sketch #devices { display: none; }
 .sketch .stage { padding-top: 18px; animation: none; }
 
 /* what it is doing, and the way to the other page */
@@ -101,6 +102,19 @@ input[type=range]::-moz-range-thumb { width: 19px; height: 19px; background: #ff
 .shop canvas { display: block; width: 100%; aspect-ratio: 1; border-radius: 8px; background: #050b0d; }
 .shop span { display: block; padding-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shop [aria-pressed=true] canvas { outline: 2px solid var(--pink); outline-offset: 2px; }
+
+#deviceList { list-style: none; margin: 0; padding: 0; }
+#deviceList li + li { border-top: 1px solid var(--rule); }
+#deviceList button { display: flex; align-items: center; width: 100%; min-height: 54px; padding: 7px 14px; font: inherit; text-align: left; color: inherit; background: none; border: 0; cursor: pointer; }
+#deviceList button > span { flex: 1; min-width: 0; }
+#deviceList b { display: block; font-weight: 500; }
+#deviceList small { display: block; color: var(--soft); font-size: .8rem; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deviceList .dot { flex: none; margin-right: 12px; }
+#deviceList .dot.on { background: #35b81f; }
+#deviceList .serial { flex: none; margin-left: 10px; font-variant-numeric: tabular-nums; }
+#deviceList [aria-current] { background: color-mix(in srgb, var(--sun) 20%, transparent); }
+#deviceList button:disabled { cursor: default; } #deviceList button:disabled b { color: var(--soft); }
+#deviceList button:focus-visible { outline-offset: -3px; }
 
 #clips { list-style: none; margin: 0; padding: 0; }
 #clips li { display: flex; align-items: center; padding: 9px 4px 9px 14px; }

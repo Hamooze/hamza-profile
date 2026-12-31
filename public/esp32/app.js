@@ -23,8 +23,18 @@ let key = localStorage.getItem('keychain');
 addEventListener('hashchange', () => { if (CODE.test(location.hash)) location.reload(); });
 addEventListener('pageshow', (e) => { if (e.persisted && localStorage.getItem('keychain') !== key) location.reload(); });   // back from Controls, where Quit is
 
+// ---- the devices that belong together. The page is about one of them at a time: "on", or the one this phone connected to.
+const saved = (name) => { try { return JSON.parse(localStorage.getItem(name)); } catch { return null; } };
+const save = (name, v) => { try { localStorage.setItem(name, JSON.stringify(v)); } catch {} };
+let on = localStorage.getItem('keychain.on'), group = saved('keychain.devices') ?? { mine: null, devices: [] };
+const device = () => group.devices.find((t) => t.serial === (on ?? group.mine));
+const itsName = () => device()?.name ?? 'your keychain';
+function goHome() { on = null; localStorage.removeItem('keychain.on'); }   // back to the device this phone connected to
+const stateName = () => `keychain.state.${on ?? group.mine ?? ''}`;
+
 async function api(method, path, body, headers = {}) {
   let r;
+  if (on) path += `${path.includes('?') ? '&' : '?'}on=${on}`;
   try { r = await fetch(path, { method, body, headers: { authorization: `Bearer ${key}`, ...headers } }); }
   catch { throw new Error('No internet on this phone right now. Your keychain keeps playing what it has.'); }
   if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error ?? 'Something went wrong. Try again.'), { status: r.status });
@@ -51,14 +61,16 @@ async function drop(id) { for (const n of [id, `${id}.jpg`]) { mem.delete(n); (a
 // ---- the line under the keychain
 function say(text, bad = false) { $('said').textContent = text; $('status').classList.toggle('bad', bad); }
 const oops = (e) => say(e.message, true);
-const isOnline = () => state && Date.now() - state.seen < 100000;
+const live = (seen) => Date.now() - seen < 100000;
+const isOnline = () => !!state && live(state.seen);
 function describe() {
-  if (!state) return say(key ? 'Finding your keychain…' : 'Connect your keychain, or look around first.');
+  if (!state) return say(key ? `Finding ${itsName()}…` : 'Connect your keychain, or look around first.');
   const c = state.clips.find((c) => c.id === state.current);
-  if (!c) return say('Pick something to play.');
-  if (state.playing === c.id) return say(isOnline() ? `Playing ${c.name}` : `Offline, still playing ${c.name}`);
-  if (isOnline()) return say(state.have?.includes(c.id) ? `Switching to ${c.name}…` : `Sending ${c.name}…`);
-  say(`${c.name} is next. Turn on your hotspot.`);
+  const on = device() ? ` on ${itsName()}` : '', to = device() ? ` to ${itsName()}` : '';
+  if (!c) return say(`Pick something to play${on}.`);
+  if (state.playing === c.id) return say(isOnline() ? `Playing ${c.name}${on}` : `${device() ? `${itsName()} is offline` : 'Offline'}, still playing ${c.name}`);
+  if (isOnline()) return say(state.have?.includes(c.id) ? `Switching to ${c.name}${on}…` : `Sending ${c.name}${to}…`);
+  say(`${c.name} is next${on}. Turn on its hotspot.`);
 }
 
 // ---- the preview plays like the real screen does
@@ -75,7 +87,8 @@ requestAnimationFrame(function tick(t) {
   shopTick(t); requestAnimationFrame(tick);
 });
 function setScreen(s) {
-  if (s && (s.w !== screen.w || s.h !== screen.h || s.round !== screen.round)) { screen = s; drawing = new Drawing(screen); }
+  const other = s && (s.w !== screen.w || s.h !== screen.h || s.round !== screen.round);
+  if (other) { screen = s; drawing = new Drawing(screen); if (media && !busy) close(); }   // what was being made has the wrong size now
   if (canvas.width !== screen.w || canvas.height !== screen.h) { canvas.width = screen.w; canvas.height = screen.h; }
   $('case').classList.toggle('round', !!screen.round); $('clips').classList.toggle('round', !!screen.round);
   paintNow();
@@ -112,6 +125,45 @@ async function thumb(c, el) {
     el.width = f.image.width; el.height = f.image.height; el.getContext('2d').drawImage(f.image, 0, 0);
   } catch {}
 }
+let listed = '';
+function showDevices() {
+  $('devices').hidden = !key || group.devices.length < 2;
+  $('libraryName').textContent = device() ? `Clips on ${itsName()}` : 'My clips'; $('send').textContent = `Put it on ${device() ? itsName() : 'my keychain'}`;
+  $('chain').toggleAttribute('hidden', device()?.kind === 'headclip');
+  const rows = group.devices.map((t) => {
+    const here = t === device(), mine = here && state && state.seen >= t.seen, seen = mine ? state.seen : t.seen, playing = mine ? state.clips.find((c) => c.id === state.playing)?.name : t.playing;
+    return { ...t, here, on: t.ready && live(seen), how: !t.ready ? 'Not set up yet' : !live(seen) ? 'Offline' : playing ? `Live, playing ${playing}` : 'Live' };
+  });
+  const now = JSON.stringify(rows.map((t) => [t.serial, t.name, t.here, t.on, t.how]));
+  if (now === listed) return;   // so whoever is moving through the list with a keyboard keeps their place
+  listed = now;
+  $('deviceList').replaceChildren(...rows.map((t) => {
+    const b = make('button', { type: 'button', disabled: !t.ready, onclick: () => openDevice(t.serial) },
+      make('i', { className: `dot${t.on ? ' on' : ''}` }), make('span', {}, make('b', { textContent: t.name }), make('small', { textContent: t.how })), make('small', { className: 'serial', textContent: t.serial }));
+    if (t.here) b.setAttribute('aria-current', 'true');
+    return make('li', {}, b);
+  }));
+}
+let deviceTimer;
+async function findDevices() {
+  clearTimeout(deviceTimer);
+  if (!key) return;
+  const mine = key;
+  try { const g = await (await api('GET', 'api/devices')).json(); if (mine !== key) return; group = g; save('keychain.devices', g); showDevices();
+    if (on && !g.devices.some((t) => t.serial === on && t.ready)) openDevice(g.mine);   // it was taken off the list
+    if (!media && !busy && !state) describe(); } catch {}
+  if (!document.hidden) deviceTimer = setTimeout(findDevices, 20000);
+}
+function openDevice(serial) {
+  if (busy || serial === (on ?? group.mine)) return;
+  turn++; clearTimeout(timer);
+  if (serial === group.mine) goHome(); else { on = serial; localStorage.setItem('keychain.on', serial); }
+  newest = 0; hurryUntil = 0; shown = null; showAll = false; state = saved(stateName());
+  if (!media) show(null);
+  if (state) setScreen(state.screen);
+  render(); if (!media) { describe(); showCurrent(); }
+  refresh(); scrollTo({ top: 0, behavior: calm ? 'auto' : 'smooth' });
+}
 const thumbs = new Map(), FEW = 3;
 let showAll = false;
 $('more').onclick = () => { showAll = !showAll; render(); };
@@ -124,7 +176,7 @@ function render() {
   for (const t of ['ready', 'text', 'draw', 'upload']) { $(t).hidden = t !== tab; $(`tab-${t}`).setAttribute('aria-selected', t === tab); $(`tab-${t}`).tabIndex = t === tab ? 0 : -1; }
   $('frameIt').hidden = !media?.crop; $('scribble').hidden = media?.kind !== 'image'; $('pick').textContent = media?.crop ? 'Choose another' : 'Choose a GIF, photo or video';
   $('paletteRow').hidden = !(media && item && tab === 'ready');
-  $('dot').hidden = !state; $('dot').classList.toggle('on', !!isOnline());
+  showDevices(); $('dot').hidden = !state; $('dot').classList.toggle('on', !!isOnline());
   // A few at a time, so making something new is never far down. The chosen and starred ones always show.
   const every = state?.clips ?? [], top = (c) => c.id === state.current || c.id === state.favorite, first = new Set([...every.filter(top), ...every.filter((c) => !top(c))].slice(0, FEW));
   $('more').hidden = every.length <= FEW; $('more').textContent = showAll ? 'Show fewer' : `Show all ${every.length}`;
@@ -146,7 +198,7 @@ let turn = 0, newest = 0;
 function accept(s) {
   if (s.v < newest) return watch();   // answers can arrive out of order
   newest = s.v ?? 0;
-  state = s; try { localStorage.setItem('keychain.state', JSON.stringify(s)); } catch {}
+  state = s; save(stateName(), s);
   setScreen(s.screen); render(); if (!media && !busy) describe(); showCurrent(); watch();
 }
 async function act(run, guess) {
@@ -173,7 +225,7 @@ function watch() {
   }, waiting && Date.now() < hurryUntil ? 1500 : 20000);
 }
 const refresh = () => act(() => api('GET', 'api/state'));
-document.addEventListener('visibilitychange', () => { if (!document.hidden && key && !busy) refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && key && !busy) { refresh(); findDevices(); } });
 addEventListener('online', () => { if (key && !busy) refresh(); });
 
 // ---- choices are rows of little buttons where one is pressed
@@ -309,9 +361,10 @@ async function connect() {
   checking = $('code').disabled = $('join').disabled = true; say('Checking…');
   try {
     const { key: mine } = await (await api('POST', 'api/pair', JSON.stringify({ code }))).json();
-    forgetEverything(); localStorage.setItem('keychain', key = mine); state = null; newest = 0; joining = looking = false;
+    forgetEverything(); localStorage.setItem('keychain', key = mine); state = null; newest = 0; on = null; group = { mine: null, devices: [] }; joining = looking = false;
     $('code').value = ''; $('code').blur(); say('Got it! Finding your clips…');
-    if (await refresh() && media) say('Connected! Now put this one on your keychain.');
+    await findDevices();
+    if (await refresh() && media) say('Connected! Now you can send this one.');
     render(); scrollTo({ top: 0, behavior: calm ? 'auto' : 'smooth' });
   } catch (e) { $('code').value = ''; oops(e); }
   finally { checking = $('code').disabled = $('join').disabled = false; if (!key) $('code').focus(); }
@@ -372,9 +425,12 @@ $('send').onclick = async () => {
 chips($('groups'), GROUPS, (b, g) => { b.textContent = g[0].toUpperCase() + g.slice(1); }, shop); shop('all');
 setScreen(); render(); describe();
 if (!key) showCurrent(); else {
-  try { state = JSON.parse(localStorage.getItem('keychain.state')); } catch {}
+  state = saved(stateName());
+  findDevices();
   if (state) { setScreen(state.screen); render(); describe(); showCurrent(); } else describe();
-  api('GET', 'api/state').then((r) => r.json()).then(accept).catch((e) => {
+  const mine = turn;
+  api('GET', 'api/state').then((r) => r.json()).then((s) => { if (mine === turn) accept(s); }).catch((e) => {
+    if (mine !== turn) return;
     if (e.status === 401 || e.status === 403) { forgetEverything(); key = null; state = null; render(); shown = null; showCurrent(); }
     oops(e); watch();
   });

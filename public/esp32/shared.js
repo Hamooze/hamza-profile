@@ -1,5 +1,5 @@
 // Used by the main page and the Controls page.
-export function forgetEverything() { localStorage.removeItem('keychain'); localStorage.removeItem('keychain.state'); globalThis.caches?.delete('keychain'); }
+export function forgetEverything() { Object.keys(localStorage).filter((k) => k.startsWith('keychain')).forEach((k) => localStorage.removeItem(k)); globalThis.caches?.delete('keychain'); }
 
 // Two taps for things that cannot be undone.
 export function sure(el, question, run) {

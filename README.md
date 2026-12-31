@@ -28,7 +28,13 @@ A page for putting ready-made animations, words, drawings, GIFs, photos, and sho
 - Connecting: the keychain asks the website for four digits and shows them for a minute. Typing them into the page gives that phone a key of its own (up to 12 phones). A code works once and dies after 5 wrong guesses, because anyone can open the page.
 - Backend: `src/app/esp32/api/[route]/route.ts` and `src/lib/keychain`. A picked file can be up to 10 MB; the phone turns it into a clip of at most 3 MB, which is the most the keychain can take while it still plays the last one.
 - Storage: a private Vercel Blob store in Mumbai (`bom1`), where the backend also runs (`vercel.json`). Check-ins are answered from Vercel's Runtime Cache, so they rarely count towards Blob's monthly limits. Local runs use a temporary folder.
-- `KEYCHAIN_IDS`: the keychains allowed to use it, separated by commas. Others are refused.
+- `KEYCHAIN_IDS`: the ids of the devices allowed to use it, separated by commas. Others are refused. They go in the same
+  order as `data/keychains.json`, which gives each one its serial number and name. Leave a gap (`id1,,id3`) for one that
+  is not built yet.
+
+To add a device: load the firmware on it, read its id from the `[info]` line over USB, put it on the list in
+`data/keychains.json` and in `KEYCHAIN_IDS`, and deploy. A phone connected to any device on the list can see and change
+all of them.
 - `KEYCHAIN_BLOB_TOKEN`: the key to that store. Without it, `BLOB_READ_WRITE_TOKEN` is used.
 - Tests: `npm test`.
 

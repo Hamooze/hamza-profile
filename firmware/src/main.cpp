@@ -52,6 +52,7 @@ static String site, deviceId, apName, apPass;
 static char deviceKey[33] = "";                       // fixed size: it can change while the code is being drawn
 static char pick[17] = ""; static int pickRev = -1;   // a switch made here, for the website to hear about
 static int libraryRev = -1;
+static char myName[33] = "", mySerial[9] = "";         // what the website calls this one. Read and changed under Hold
 static char order[MAX_LIST][17] = {};                 // the clips as the page lists them, for going to the previous and next one
 static volatile bool nudge = false;                   // someone is holding it, so have a quiet look for the hotspot
 
@@ -157,7 +158,9 @@ static void codeScreen() {
   int w = lcd.width(), h = lcd.height(), tw = w * 19 / 100, th = w * 28 / 100, gap = w * 3 / 100, x = (w - tw * 4 - gap * 3) / 2, y = (h - th) / 2;
   int at = site.indexOf("://"); String where = at < 0 ? site : site.substring(at + 3);
   lcd.startWrite(); lcd.fillScreen(NIGHT); lcd.setTextDatum(textdatum_t::middle_center);
-  lcd.setFont(&fonts::Font2); lcd.setTextColor(PINK, NIGHT); lcd.drawString(where, w / 2, h * 17 / 100);
+  char who[sizeof myName + sizeof mySerial + 2] = ""; { Hold hold; if (myName[0]) snprintf(who, sizeof who, "%s  %s", myName, mySerial); }
+  lcd.setFont(&fonts::Font2); lcd.setTextColor(PINK, NIGHT); lcd.drawString(where, w / 2, h * (who[0] ? 14 : 17) / 100);
+  if (who[0]) { lcd.setTextColor(LIME, NIGHT); lcd.drawString(who, w / 2, h * 25 / 100); }
   lcd.setTextColor(0xFFFFFFu, NIGHT); lcd.drawString("type me on the page", w / 2, h * 75 / 100);
   lcd.setFont(w < 200 ? &fonts::Font4 : &fonts::Font7); lcd.setTextColor(NIGHT, LIME);
   for (int i = 0; i < 4; i++, x += tw + gap) { lcd.fillRect(x + 4, y + 4, tw, th, PINK); lcd.fillRect(x, y, tw, th, LIME); char d[2] = {pageCode[i], 0}; lcd.drawString(d, x + tw / 2, y + th / 2); }
@@ -289,6 +292,12 @@ static bool askSite(Want &w) {
     Clip &to = w.list[w.n]; copyId(to.id, cJSON_GetObjectItem(c, "id"));
     if (to.id[0] && cJSON_IsNumber(size) && cJSON_IsNumber(crc)) { to.size = (uint32_t)size->valuedouble; to.crc = (uint32_t)crc->valuedouble; w.n++; }
   }
+  // Which of the family this is, to show with its code.
+  auto called = [&](const char *what, char *is, size_t size) {
+    cJSON *v = cJSON_GetObjectItem(j, what); if (!cJSON_IsString(v) || !strncmp(v->valuestring, is, size - 1)) return;
+    { Hold h; strlcpy(is, v->valuestring, size); } prefs.putString(what, is);
+  };
+  called("name", myName, sizeof myName); called("serial", mySerial, sizeof mySerial);
   static char now[MAX_LIST][17]; int k = 0; memset(now, 0, sizeof now); cJSON *o = cJSON_GetObjectItem(j, "order");
   cJSON_ArrayForEach(c, o) if (k < MAX_LIST) copyId(now[k++], c);
   if (o && memcmp(now, order, sizeof order)) { Hold h; memcpy(order, now, sizeof order); prefs.putBytes("order", order, sizeof order); }
@@ -571,40 +580,59 @@ static void goToSleep(uint32_t wakeAfter = 0) {
   esp_deep_sleep_start();
 }
 
+// A timer looks at the switches every 5 ms and notes each change with its time. Drawing a frame of a busy clip takes longer
+// than a quick tap, so looking between frames missed some.
+struct Press { int down; uint32_t t; };                // 1 and 2 for the switches, 3 for both, 0 for neither
+static QueueHandle_t presses;
+static void watchSwitches(void *) {
+  static int raw = 0, now = -1; static uint32_t since = 0;
+  uint32_t t = millis();
+  letGo();
+  int r = (digitalRead(SWITCH_1) ? 0 : 1) | (digitalRead(SWITCH_2) && digitalRead(BOOT) ? 0 : 2);
+  if (r != raw) { raw = r; since = t; }
+  else if (r != now && t - since > 20) { now = r; Press p = {r, since}; xQueueSend(presses, &p, 0); }
+}
+static void startSwitches() {
+  presses = xQueueCreate(32, sizeof(Press));
+  esp_timer_create_args_t a = {}; a.callback = watchSwitches; a.name = "switches"; a.skip_unhandled_events = true;
+  esp_timer_handle_t timer; ESP_ERROR_CHECK(esp_timer_create(&a, &timer)); ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 5000));
+}
+
 // A press counts on letting go, a hold as soon as it is long enough. Restarting waits for letting go, because BOOT means
 // something else while it starts.
 //   switch 1: previous clip, held for off     switch 2: next clip, held for the code     either, twice: the favorite
 //   both held: restart
 static void readSwitches() {
-  static int now = -1, raw = 0, seen = 0, clicks = 0, who = 0; static uint32_t since = 0, began = 0, last = 0; static bool held = false;
-  uint32_t t = millis();
-  letGo();
-  int r = (digitalRead(SWITCH_1) ? 0 : 1) | (digitalRead(SWITCH_2) && digitalRead(BOOT) ? 0 : 2);
-  if (r != raw) { raw = r; since = t; }
-  if (t - since > 25 && r != now) {
-    if (now < 0) { if (!r) now = 0; return; }         // down since it started, like the press that woke it up: not meant for us
-    if (!now) { began = t; seen = 0; held = false; }
-    if ((seen | r) == 3 && seen != 3) { began = t; held = false; }
-    seen |= r; now = r;
-    if (!now) {
-      if (seen == 3) { if (held) restart(); clicks = 0; }
-      else if (!held) {
-        if (clicks && who != seen) { int n = clicks; clicks = 0; tapped(who, n); }
-        who = seen; clicks++; last = t;
-        if (!favId[0] || running(codeUntil)) { clicks = 0; tapped(who, 1); }   // no second tap to wait for
-      }
-    }
-  }
-  if (now > 0 && now == seen && !held && t - began > HOLD) {
+  static int now = -1, seen = 0, clicks = 0, who = 0; static uint32_t began = 0, last = 0; static bool held = false;
+  auto done = []() { if (clicks) { int n = clicks; clicks = 0; tapped(who, n); } };
+  auto holding = [](uint32_t t) {
+    if (now <= 0 || now != seen || held || t - began <= HOLD) return;
     held = true; clicks = 0;
     if (now == 1) goToSleep(testWake);
     else if (now == 2) { Serial.println("[switch] 2, held"); codes(); }
     else toast("let go, i'll reboot", 60000);
+  };
+  Press p;
+  while (xQueueReceive(presses, &p, 0)) {
+    if (now < 0) { if (!p.down) now = 0; continue; }  // down since it started, like the press that woke it up: not meant for us
+    holding(p.t);
+    if (!now) { if (p.t - last > CLICK_GAP) done(); began = p.t; seen = 0; held = false; }
+    if ((seen | p.down) == 3 && seen != 3) { began = p.t; held = false; }
+    seen |= p.down; now = p.down;
+    if (now) continue;
+    if (seen == 3) { if (held) restart(); clicks = 0; }
+    else if (!held) {
+      if (who != seen) done();
+      who = seen; clicks++; last = p.t;
+      if (!favId[0] || running(codeUntil)) { clicks = 0; tapped(who, 1); }   // no second tap to wait for
+    }
   }
-  if (!now && clicks && t - last > CLICK_GAP) { int n = clicks; clicks = 0; tapped(who, n); }
+  uint32_t t = millis();
+  holding(t);
+  if (!now && t - last > CLICK_GAP) done();
 }
 static void info() {
-  Serial.printf("[info] id=%s site=%s phones=%d screen=%s %dx%d %s\n", deviceId.c_str(), site.length() ? site.c_str() : "(not set)",
+  Serial.printf("[info] id=%s name=%s serial=%s site=%s phones=%d screen=%s %dx%d %s\n", deviceId.c_str(), myName[0] ? myName : "(none yet)", mySerial[0] ? mySerial : "(none yet)", site.length() ? site.c_str() : "(not set)",
                 phoneCount, sc.driver, sc.w, sc.h, lcdOk ? "running" : "not running");
   Hold h; bool used[256]; usedBlocks(used); int saved = 0, spare = 0; for (auto &s : shelf) saved += s.c.id[0] && s.done == s.c.size; for (int b = 0; b < blockCount; b++) spare += !used[b];
   Serial.printf("[info] %s, playing=%s favorite=%s last=%s, %d clips saved, %d of %d blocks free, connections=%u, free ram %u, free psram %u\n", online ? "online" : "offline",
@@ -667,7 +695,7 @@ static void wipe() {
   const esp_partition_t *clips = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, nullptr);
   bool ok = clips && esp_partition_erase_range(clips, 0, clips->size) == ESP_OK;
   for (int i = 0; i < MAX_SAVED; i++) { char k[4]; snprintf(k, sizeof k, "c%d", i); if (prefs.isKey(k)) prefs.remove(k); }
-  for (const char *k : {"phones", "play", "last", "fav", "pick", "rev", "again", "order"}) if (prefs.isKey(k)) prefs.remove(k);
+  for (const char *k : {"phones", "play", "last", "fav", "pick", "rev", "again", "order", "name", "serial"}) if (prefs.isKey(k)) prefs.remove(k);
   prefs.putString("ap", secret(5)); prefs.putString("next", secret(16));
   if (ok) prefs.remove("wipe");
   Serial.printf("[start] wiped, %s\n", ok ? "ok" : "but the clips could not be erased");
@@ -692,8 +720,10 @@ void setup() {
 #ifdef SELFTEST
   prefs.end(); prefs.begin("selftest"); prefs.clear();   // real phones and settings are left alone
 #endif
+  startSwitches();
   openShelf(); loadPhones();
   libraryRev = pickRev = prefs.getInt("rev", -1); strlcpy(pick, prefs.getString("pick", "").c_str(), sizeof pick);
+  strlcpy(myName, prefs.getString("name", "").c_str(), sizeof myName); strlcpy(mySerial, prefs.getString("serial", "").c_str(), sizeof mySerial);
   if (prefs.getBytesLength("order") == sizeof order) prefs.getBytes("order", order, sizeof order);
   if (!phoneCount) wantSetup = true;
   if (prefs.getBool("again", false)) { prefs.remove("again"); if (phoneCount) reconnect(); }

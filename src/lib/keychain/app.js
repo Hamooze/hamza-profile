@@ -21,8 +21,10 @@ const NO_CODE = 'That code has run out. Hold switch 2 on your keychain for a new
 const EMPTY = { clips: [], current: null, favorite: null, rev: 0, v: 0 };   // a library with nothing in it yet
 
 // allow(id) decides which keychains may use this website at all, so strangers cannot fill up its storage.
+// devices are the ones that belong together, as { serial, name, kind, id }. A phone connected to one of them may open
+// every other one too, with ?on=serial. One without an id is on the list but not built yet.
 // The store is slow, limited and permanent. The cache is quick and may forget anything at any time.
-export function createApp(store, { now = Date.now, allow = () => true, cache = memoryCache() } = {}) {
+export function createApp(store, { now = Date.now, allow = () => true, devices = [], cache = memoryCache() } = {}) {
   // Two files per keychain, each with one writer: the keychain writes device.json and the website writes
   // library.json. A check-in that lands in the middle of an upload can then never undo it.
   const deviceKey = (id) => `devices/${id}/device.json`;
@@ -91,8 +93,8 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
   }
 
   // Every request carries the keychain's id and a secret key: the keychain's own, or that of a phone connected to it.
-  // own: only for the keychain itself.
-  async function auth(req, { create = false, own = false } = {}) {
+  // own: only for the keychain itself. home: always about the device this phone is connected to, whatever ?on says.
+  async function auth(req, { create = false, own = false, home = own } = {}) {
     const [, id, key] = /^Bearer ([a-f0-9]{12})\.([a-f0-9]{32})$/.exec(req.headers.get('authorization') ?? '') ?? [];
     if (!id) return { error: fail(401, 'Type the code from your keychain to connect it.') };
     if (!allow(id)) return { error: fail(403, 'This keychain is not set up on this website.') };
@@ -101,7 +103,17 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       if (!(await isPhone(id, sha(key)))) return { error: fail(403, 'This phone is not connected to that keychain any more. Hold switch 2 on it for a new code.') };
       if (own) return { error: fail(403, 'Only the keychain itself can do that.') };
     }
-    if (!dev && !create) return { error: fail(404, 'This keychain has not been online yet. Turn on your hotspot, then try again.') };
+    const other = home ? null : new URL(req.url).searchParams.get('on');
+    if (other !== null) {
+      const to = devices.some((t) => t.id === id) && devices.find((t) => t.serial === other);
+      if (!to) return { error: fail(404, 'That device is not on the list.') };
+      if (!to.id) return { error: fail(404, `${to.name} is not set up yet.`) };
+      if (to.id !== id) {
+        const [dev, lib] = await Promise.all([read(deviceKey(to.id)), read(libraryKey(to.id))]);
+        return dev ? { id: to.id, d: { dev, lib: { ...EMPTY, ...lib } } } : { error: fail(404, `${to.name} has not been online yet.`) };
+      }
+    }
+    if (!dev && !create) return { error: fail(404, 'This keychain has not been online yet. Turn on its hotspot, then try again.') };
     return {
       id,
       d: {
@@ -159,7 +171,8 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
   // The website's side of a change. edit() may run more than once, so it only touches the library it is given.
   // meanwhile(job) is for a file that is stored alongside, after(run) for what has to wait until the change is safe.
   const change = (edit) => async (req, url) => {
-    const who = /^Bearer ([a-f0-9]{12})\./.exec(req.headers.get('authorization') ?? '')?.[1] ?? '', files = new Set(); let then = [];
+    const on = url.searchParams.get('on'), mine = /^Bearer ([a-f0-9]{12})\./.exec(req.headers.get('authorization') ?? '')?.[1] ?? '';
+    const who = (on && devices.find((t) => t.serial === on)?.id) || mine, files = new Set(); let then = [];
     const r = await inTurn(who, async () => {
       const a = await auth(req);
       if (a.error) return { no: a.error };
@@ -222,7 +235,9 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       const on = current(d), { clips, favorite, rev } = d.lib;
       const rank = (c) => (c.id === on ? 0 : c.id === favorite ? 1 : 2);
       const list = [...clips].sort((a, z) => rank(a) - rank(z)).map(({ id, size, crc }) => ({ id, size, crc }));
+      const { serial, name } = devices.find((t) => t.id === id) ?? {};
       return json({
+        serial, name,
         clip: list.find((c) => c.id === on) ?? null,   // for keychains that have not been updated yet
         play: on, favorite, rev, clips: list, order: clips.map((c) => c.id), poll: now() - opened(open) < PAGE_OPEN ? 2 : 15, hi: open?.hi,
       });
@@ -270,6 +285,18 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       await revise(phonesKey(id), { phones: [] }, (v) => { v.phones = []; });
       await write(deviceKey(id), { ...d.dev, key: sha(key), playing: null, have: [], pick: null, seen: now(), stored: now() });
       return json({});
+    },
+
+    // Every device that belongs with this one, and whether it is live.
+    'GET /api/devices': async (req) => {
+      const { id, error } = await auth(req, { home: true });
+      if (error) return error;
+      const mine = devices.find((t) => t.id === id);
+      if (!mine) return json({ mine: null, devices: [] });
+      return json({ mine: mine.serial, devices: await Promise.all(devices.map(async ({ serial, name, kind, id }) => {
+        const [dev, lib] = id ? await Promise.all([read(deviceKey(id)), read(libraryKey(id))]) : [];
+        return { serial, name, kind, ready: !!dev, seen: dev?.seen ?? 0, playing: lib?.clips?.find((c) => c.id === dev?.playing)?.name ?? null };
+      })) });
     },
 
     'GET /api/state': async (req) => {

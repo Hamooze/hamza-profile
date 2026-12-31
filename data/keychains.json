@@ -1,0 +1,5 @@
+[
+  { "serial": "001", "name": "H Key chain", "kind": "keychain" },
+  { "serial": "002", "name": "M Key chain", "kind": "keychain" },
+  { "serial": "003", "name": "M Head clip", "kind": "headclip" }
+]

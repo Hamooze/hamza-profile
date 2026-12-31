@@ -43,28 +43,26 @@ const mix = (a, b, v) => { const q = rgb(a), w = rgb(b); return `rgb(${q.map((n,
 function fade(c, x0, y0, x1, y1, ...stops) { const g = c.createLinearGradient(x0, y0, x1, y1); stops.forEach((q, i) => g.addColorStop(i / (stops.length - 1), q)); return g; }
 const line = (c, color, w, path) => { c.lineCap = c.lineJoin = 'round'; c.strokeStyle = color; c.lineWidth = w; c.beginPath(); path(); c.stroke(); };
 
-// Stitched pictures: painted on a sheet of their own, then covered in rows of tiny letters, dark in between and a little
-// brighter on the letters, so they look knitted out of text. What is behind them stays plain.
-const sheet = Object.assign(document.createElement('canvas'), { width: S, height: S }), sheetCtx = sheet.getContext('2d');
-const letters = {};
-function rowsOf(text) {
-  if (letters[text]) return letters[text];
-  const el = Object.assign(document.createElement('canvas'), { width: S, height: S }), c = el.getContext('2d');
-  c.fillStyle = 'rgb(0 0 0 / .36)'; c.fillRect(0, 0, S, S); c.font = `800 7px ${MONO}`; c.textAlign = 'center'; c.textBaseline = 'middle';
-  for (const [mode, color] of [['destination-out', '#000'], ['source-over', 'rgb(255 255 255 / .09)']]) {
-    c.globalCompositeOperation = mode; c.fillStyle = color;
-    for (let y = 0; y < 40; y++) for (let x = 0; x < 60; x++) c.fillText(text[(x + y * 7) % text.length], x * 4 + 2, y * 6 + 3.5);
-  }
-  return (letters[text] = el);
+// Pictures made of nothing but characters, 40 across and 30 down. The picture is painted on a sheet first. Then every cell
+// gets the character that pick() chooses for what is there, in the color it has there. A character is 5 x 7 dots: one base-32
+// digit per row.
+const sheet = Object.assign(document.createElement('canvas'), { width: S, height: S }), sheetCtx = sheet.getContext('2d', { willReadFrequently: true });
+const COLS = 40, ROWS = 30, cells = Object.assign(document.createElement('canvas'), { width: COLS, height: ROWS }), cellCtx = cells.getContext('2d', { willReadFrequently: true });
+const GLYPHS = Object.fromEntries('00000cc 0000c48 0cc0cc0 0cc0c48 000v000 00v0v00 044v440 04lel40 aavavaa op248j3 ehnlnge cik8lid 4fke5u4 11248gg gg84211 4444444 2488842 8422248 3448443 o44244o 248g842 8421248 ehjlphe 4c4444e 000000v 4480000 008l200 00e1fhf ggmphhu 00egghe 00ehvge 698s888 40c444e c44444e 00qllll 00mphhh 00ehhhe 00uhugg 00mpggg 00ege1u 88s8896 00hhhjd 00hhha4 00hhlla ggmphhh'
+  .split(' ').map((g, i) => [".,:;-=+*#%@&$/\\|(){}<>01_'~abcefilmnoprstuvwh"[i], [...g].map((d) => parseInt(d, 32))]));
+const page = sheetCtx.createImageData(S, S);
+function type(ch, x, y, color) {   // color(k): the red, green and blue of dot k
+  const rows = GLYPHS[ch]; if (!rows) return; x = Math.round(x); y = Math.round(y);
+  for (let j = 0; j < 7; j++) for (let i = 0; i < 5; i++) if (rows[j] >> (4 - i) & 1 && x + i >= 0 && x + i < S && y + j >= 0 && y + j < S) { const k = ((y + j) * S + x + i) * 4; page.data.set(color(k), k); page.data[k + 3] = 255; }
 }
-function stitched(c, text, paint) {
-  const s = sheetCtx; s.clearRect(0, 0, S, S); s.save(); paint(s); s.restore();
-  s.save(); s.globalCompositeOperation = 'source-atop'; s.drawImage(rowsOf(text), 0, 0); s.restore(); c.drawImage(sheet, 0, 0);
+function look(paint) {   // the color of every cell, four numbers each
+  sheetCtx.clearRect(0, 0, S, S); sheetCtx.save(); paint(sheetCtx); sheetCtx.restore();
+  cellCtx.clearRect(0, 0, COLS, ROWS); cellCtx.imageSmoothingQuality = 'high'; cellCtx.drawImage(sheet, 0, 0, COLS, ROWS); return cellCtx.getImageData(0, 0, COLS, ROWS).data;
 }
 
 function tulip(c, x, y, k, turn, open, q) {   // q: the colors from the tip of a petal to its foot, then the edge and the inside
   c.save(); c.translate(x, y); c.rotate(turn); c.scale(k * 1.06, k);
-  const petal = (from, path) => shape(c, fade(c, 0, from, 0, 25, q.tip, q.light, q.main, q.main, q.deep), q.edge, 1.5, path);
+  const petal = (from, path) => shape(c, fade(c, 0, from, 0, 25, q.tip, q.light, q.main, q.main, q.deep), q.edge, 2.4, path);
   if (open) {   // the petals at the back, and the dark inside
     petal(-32, () => { c.moveTo(-15, 0); c.bezierCurveTo(-18, -16, -13, -23, -8, -24); c.quadraticCurveTo(-4, -21, -1, -27); c.quadraticCurveTo(4, -20, 9, -24); c.bezierCurveTo(14, -21, 18, -14, 15, 0); c.closePath(); });
     shape(c, fade(c, 0, -20, 0, 0, q.deep, q.inside), '', 0, () => { c.moveTo(-12, -10); c.quadraticCurveTo(-7, -19, 0, -17); c.quadraticCurveTo(8, -19, 12, -10); c.lineTo(5, 2); c.lineTo(-5, 2); c.closePath(); });
@@ -84,89 +82,100 @@ function tulip(c, x, y, k, turn, open, q) {   // q: the colors from the tip of a
   line(c, q.deep, 1.3, () => { c.moveTo(1, open ? -4 : -12); c.quadraticCurveTo(-1, 6, 1, 20); });
   c.restore();
 }
-const BUNCH = [[82, 36, 0.98, -0.2, 0], [122, 27, 1.08, 0.04, 1], [162, 36, 1.12, 0.2, 0], [50, 62, 0.92, -0.46, 1], [100, 53, 0.98, -0.1, 1], [140, 51, 0.98, 0.12, 0], [184, 62, 1.02, 0.42, 0], [60, 80, 0.98, -0.32, 0], [119, 76, 1, -0.02, 0], [163, 82, 1.1, 0.24, 1], [84, 96, 1.1, -0.18, 1], [130, 102, 1.06, 0.08, 1]];
+const BUNCH = [[82, 46, 1.4, -0.2, 0], [127, 38, 1.45, 0.03, 1], [171, 50, 1.4, 0.26, 0], [54, 80, 1.3, -0.44, 1], [187, 84, 1.3, 0.46, 1], [100, 86, 1.5, -0.12, 1], [148, 88, 1.5, 0.16, 0]];
 const BUDS = [[66, 44], [70, 50], [98, 22], [104, 17], [101, 70], [97, 76], [103, 80], [141, 20], [150, 62], [146, 67], [152, 72], [142, 74], [176, 40], [181, 36], [64, 40]];
-function drift(c, t, n, colors) {   // petals on the wind. Each one falls a whole number of times, so the end meets the start
-  for (let i = 0; i < n; i++) {
-    const u = (rand(i + 3) + t * (1 + (i % 3 === 0))) % 1, side = i % 2 ? 1 : -1, x = 120 + side * (50 + rand(i + 40) * 66) + wave(u, 1, rand(i)) * 13, y = u * 264 - 12;
-    c.save(); c.translate(x, y); c.rotate(TAU * (t * side + rand(i + 60))); c.scale(1, 0.45 + 0.55 * abs(wave(t, 1, rand(i + 80))));
-    shape(c, colors[i % colors.length], '', 0, () => { c.moveTo(-5, 0); c.quadraticCurveTo(-2, -5, 5, -2); c.quadraticCurveTo(4, 4, -5, 0); }); c.restore();
-  }
-}
-function bouquet(c, t, p) {
+function flowers(s, t, p) {
   const white = '#ffffff', black = '#000000', paper = (v) => (v < 0 ? mix(p.b, black, -v) : mix(p.b, white, v)), ribbon = (v) => (v < 0 ? mix(p.c, black, -v) : mix(p.c, white, v));
   const q = { tip: mix(p.a, white, 0.75), light: mix(p.a, white, 0.35), main: p.a, deep: mix(p.a, black, 0.3), edge: mix(p.a, black, 0.82), inside: mix(p.a, black, 0.72), shine: mix(p.a, white, 0.66) };
-  fill(c, p.bg);
-  stitched(c, 'ILOVETULIPS', (s) => {
-    drift(s, t, 12, [q.light, q.main, q.tip]);
-    s.save(); s.translate(120, 238); s.scale(0.96, 0.96); s.translate(-120, -239);
-    // the sheet of paper behind
-    shape(s, fade(s, 30, 30, 120, 150, paper(0.1), paper(-0.12), paper(-0.55)), paper(-0.75), 1.6, () => { s.moveTo(40, 30); s.quadraticCurveTo(30, 34, 28, 50); s.lineTo(30, 82); s.lineTo(116, 160); s.lineTo(208, 62); s.lineTo(212, 28); s.closePath(); });
-    // stems and leaves
-    shape(s, '#0c2410', '', 0, () => { s.moveTo(58, 84); s.lineTo(116, 158); s.lineTo(182, 84); s.closePath(); });
-    for (const [x, y] of BUNCH) line(s, x % 4 ? '#3f8a3a' : '#2c6b2f', 3, () => { s.moveTo(x, y + 14); s.quadraticCurveTo((x + 116) / 2, y + 44, 116, 164); });
-    for (const [x, y, w, g] of [[92, 104, -9, '#2f7a34'], [110, 100, 7, '#4f9c46'], [146, 106, 9, '#2f7a34'], [156, 98, 8, '#5aa94e'], [124, 110, -6, '#3b8a3c']]) shape(s, g, '#0a1d0c', 1.2, () => { s.moveTo(x, y); s.quadraticCurveTo((x + 116) / 2 + w, 128, 116, 164); s.quadraticCurveTo((x + 116) / 2 - w, 128, x, y); });
-    const sway = (x, y, i) => wave(t, 1, x / 500 + i * 0.02) * (150 - y) * 0.016;
-    BUNCH.forEach(([x, y, k, turn, open], i) => {
-      if (i === 3 || i === 8) for (const [j, [u, v]] of BUDS.entries()) if ((j < 8) === (i === 3)) shape(s, wave(t, 2, rand(j)) > 0.55 ? white : j % 3 ? '#f5e9a8' : q.tip, '#3a3512', 1, () => s.arc(u + sway(u, v, i), v, 2.5, 0, TAU));
-      tulip(s, x + sway(x, y, i), y, k, turn + wave(t, 1, x / 500 + i * 0.02) * 0.022, open, q);
-    });
-    // the paper in front, its folds, and the two lines along its edge
-    const lip = (d) => { s.moveTo(28, 74 + d); s.bezierCurveTo(48, 100 + d, 78, 126 + d, 100, 140 + d); s.quadraticCurveTo(114, 148 + d, 128, 138 + d); s.bezierCurveTo(152, 118 + d, 188, 96 + d, 210, 50 + d); };
-    shape(s, fade(s, 40, 80, 190, 130, paper(-0.32), paper(-0.42), paper(-0.1), paper(0.08), paper(-0.25)), paper(-0.75), 1.6, () => { lip(0); s.lineTo(208, 72); s.quadraticCurveTo(176, 126, 138, 172); s.lineTo(94, 172); s.quadraticCurveTo(58, 128, 28, 84); s.closePath(); });
-    for (const [x, y, v, w] of [[62, 118, -0.6, 2], [82, 136, -0.6, 2.4], [96, 146, 0.05, 2], [112, 150, -0.6, 2.6], [130, 146, 0.2, 2.4], [146, 134, -0.5, 1.6], [166, 118, 0.2, 2], [184, 98, -0.45, 1.6]]) line(s, paper(v), w, () => { s.moveTo(x, y); s.quadraticCurveTo((x + 116) / 2 + (x - 116) * 0.08, 156, 116 + (x - 116) * 0.24, 172); });
-    line(s, paper(0.1), 5, () => lip(4)); line(s, paper(-0.8), 1.4, () => lip(1)); line(s, paper(-0.7), 1.2, () => lip(5)); line(s, paper(-0.8), 1.4, () => lip(8.5));
-    // below the ribbon the paper opens again
-    shape(s, fade(s, 78, 0, 152, 0, paper(-0.2), paper(0.15), paper(0.05), paper(-0.45)), paper(-0.75), 1.6, () => { s.moveTo(98, 170); s.quadraticCurveTo(80, 188, 82, 214); s.quadraticCurveTo(98, 226, 118, 226); s.quadraticCurveTo(140, 226, 152, 214); s.quadraticCurveTo(154, 188, 134, 170); s.closePath(); });
-    for (const [x, v] of [[92, -0.4], [104, -0.25], [122, 0.3], [132, -0.45], [143, -0.6]]) line(s, paper(v), 1.8, () => { s.moveTo(116 + (x - 116) * 0.5, 178); s.quadraticCurveTo(x, 196, x, 220); });
-    // the ribbon: two tails, two loops, one knot
-    const flap = wave(t) * 2.4;
-    shape(s, fade(s, 0, 172, 0, 236, ribbon(-0.3), p.c, ribbon(0.2)), ribbon(-0.75), 1.6, () => { s.moveTo(108, 172); s.quadraticCurveTo(94, 200, 66 + flap, 224); s.lineTo(80 + flap, 232); s.quadraticCurveTo(108, 206, 118, 178); s.closePath(); });
-    shape(s, fade(s, 0, 172, 0, 238, ribbon(-0.3), p.c, ribbon(0.2)), ribbon(-0.75), 1.6, () => { s.moveTo(114, 174); s.quadraticCurveTo(122, 208, 140 + flap, 238); s.lineTo(155 + flap, 229); s.quadraticCurveTo(134, 200, 126, 172); s.closePath(); });
-    for (const d of [-1, 1]) {
-      const at = (x) => 116 + d * x;
-      shape(s, fade(s, at(0), 160, at(48), 176, ribbon(-0.35), p.c, ribbon(0.25)), ribbon(-0.75), 1.6, () => { s.moveTo(at(2), 168); s.bezierCurveTo(at(18), 150, at(46), 150, at(48), 166); s.bezierCurveTo(at(50), 186, at(24), 188, at(2), 176); s.closePath(); });
-      shape(s, mix(p.c, black, 0.78), '', 0, () => { s.moveTo(at(12), 170); s.bezierCurveTo(at(20), 161, at(36), 161, at(37), 168); s.bezierCurveTo(at(37), 177, at(22), 178, at(12), 171); });
-      line(s, ribbon(0.45), 1.5, () => { s.moveTo(at(16), 159); s.bezierCurveTo(at(28), 154, at(41), 156, at(44), 164); });
-    }
-    shape(s, fade(s, 0, 162, 0, 182, ribbon(0.3), ribbon(-0.15)), ribbon(-0.75), 1.6, () => s.ellipse(116, 172, 8, 8.5, 0, 0, TAU));
-    s.restore();
+  s.translate(120, 238); s.scale(0.96, 0.96); s.translate(-120, -239);
+  // the sheet of paper behind
+  shape(s, fade(s, 30, 30, 120, 150, paper(-0.18), paper(-0.25), paper(-0.55)), paper(-0.75), 1.6, () => { s.moveTo(40, 30); s.quadraticCurveTo(30, 34, 28, 50); s.lineTo(30, 82); s.lineTo(116, 160); s.lineTo(208, 62); s.lineTo(212, 28); s.closePath(); });
+  // stems and leaves
+  shape(s, '#0c2410', '', 0, () => { s.moveTo(58, 84); s.lineTo(116, 158); s.lineTo(182, 84); s.closePath(); });
+  for (const [x, y] of BUNCH) line(s, x % 4 ? '#3f8a3a' : '#2c6b2f', 3, () => { s.moveTo(x, y + 14); s.quadraticCurveTo((x + 116) / 2, y + 44, 116, 164); });
+  for (const [x, y, w, g] of [[92, 104, -9, '#2f7a34'], [110, 100, 7, '#4f9c46'], [146, 106, 9, '#2f7a34'], [156, 98, 8, '#5aa94e'], [124, 110, -6, '#3b8a3c']]) shape(s, g, '#0a1d0c', 1.2, () => { s.moveTo(x, y); s.quadraticCurveTo((x + 116) / 2 + w, 128, 116, 164); s.quadraticCurveTo((x + 116) / 2 - w, 128, x, y); });
+  const sway = (x, y, i) => wave(t, 1, x / 500 + i * 0.02) * (150 - y) * 0.016;
+  BUNCH.forEach(([x, y, k, turn, open], i) => {
+    if (i === 3 || i === 5) for (const [j, [u, v]] of BUDS.entries()) if ((j < 8) === (i === 3)) shape(s, wave(t, 2, rand(j)) > 0.55 ? white : j % 3 ? '#f5e9a8' : q.tip, '#3a3512', 1, () => s.arc(u + sway(u, v, i), v, 2.5, 0, TAU));
+    tulip(s, x + sway(x, y, i), y, k, turn + wave(t, 1, x / 500 + i * 0.02) * 0.022, open, q);
   });
+  // the paper in front, its folds, and the two lines along its edge
+  const lip = (d) => { s.moveTo(28, 74 + d); s.bezierCurveTo(48, 100 + d, 78, 126 + d, 100, 140 + d); s.quadraticCurveTo(114, 148 + d, 128, 138 + d); s.bezierCurveTo(152, 118 + d, 188, 96 + d, 210, 50 + d); };
+  shape(s, fade(s, 40, 80, 190, 130, paper(-0.32), paper(-0.42), paper(-0.1), paper(0.08), paper(-0.25)), paper(-0.75), 1.6, () => { lip(0); s.lineTo(208, 72); s.quadraticCurveTo(176, 126, 138, 172); s.lineTo(94, 172); s.quadraticCurveTo(58, 128, 28, 84); s.closePath(); });
+  for (const [x, y, v, w] of [[62, 118, -0.6, 2], [82, 136, -0.6, 2.4], [96, 146, 0.05, 2], [112, 150, -0.6, 2.6], [130, 146, 0.2, 2.4], [146, 134, -0.5, 1.6], [166, 118, 0.2, 2], [184, 98, -0.45, 1.6]]) line(s, paper(v), w, () => { s.moveTo(x, y); s.quadraticCurveTo((x + 116) / 2 + (x - 116) * 0.08, 156, 116 + (x - 116) * 0.24, 172); });
+  line(s, paper(0.1), 5, () => lip(4)); line(s, paper(-0.8), 1.4, () => lip(1)); line(s, paper(-0.7), 1.2, () => lip(5)); line(s, paper(-0.8), 1.4, () => lip(8.5));
+  // below the ribbon the paper opens again
+  shape(s, fade(s, 78, 0, 152, 0, paper(-0.2), paper(0.15), paper(0.05), paper(-0.45)), paper(-0.75), 1.6, () => { s.moveTo(98, 170); s.quadraticCurveTo(80, 188, 82, 214); s.quadraticCurveTo(98, 226, 118, 226); s.quadraticCurveTo(140, 226, 152, 214); s.quadraticCurveTo(154, 188, 134, 170); s.closePath(); });
+  for (const [x, v] of [[92, -0.4], [104, -0.25], [122, 0.3], [132, -0.45], [143, -0.6]]) line(s, paper(v), 1.8, () => { s.moveTo(116 + (x - 116) * 0.5, 178); s.quadraticCurveTo(x, 196, x, 220); });
+  // the ribbon: two tails, two loops, one knot
+  const flap = wave(t) * 2.4;
+  shape(s, fade(s, 0, 172, 0, 236, ribbon(-0.3), p.c, ribbon(0.2)), ribbon(-0.75), 1.6, () => { s.moveTo(108, 172); s.quadraticCurveTo(94, 200, 66 + flap, 224); s.lineTo(80 + flap, 232); s.quadraticCurveTo(108, 206, 118, 178); s.closePath(); });
+  shape(s, fade(s, 0, 172, 0, 238, ribbon(-0.3), p.c, ribbon(0.2)), ribbon(-0.75), 1.6, () => { s.moveTo(114, 174); s.quadraticCurveTo(122, 208, 140 + flap, 238); s.lineTo(155 + flap, 229); s.quadraticCurveTo(134, 200, 126, 172); s.closePath(); });
+  for (const d of [-1, 1]) {
+    const at = (x) => 116 + d * x;
+    shape(s, fade(s, at(0), 160, at(48), 176, ribbon(-0.35), p.c, ribbon(0.25)), ribbon(-0.75), 1.6, () => { s.moveTo(at(2), 168); s.bezierCurveTo(at(18), 150, at(46), 150, at(48), 166); s.bezierCurveTo(at(50), 186, at(24), 188, at(2), 176); s.closePath(); });
+    shape(s, mix(p.c, black, 0.78), '', 0, () => { s.moveTo(at(12), 170); s.bezierCurveTo(at(20), 161, at(36), 161, at(37), 168); s.bezierCurveTo(at(37), 177, at(22), 178, at(12), 171); });
+    line(s, ribbon(0.45), 1.5, () => { s.moveTo(at(16), 159); s.bezierCurveTo(at(28), 154, at(41), 156, at(44), 164); });
+  }
+  shape(s, fade(s, 0, 162, 0, 182, ribbon(0.3), ribbon(-0.15)), ribbon(-0.75), 1.6, () => s.ellipse(116, 172, 8, 8.5, 0, 0, TAU));
 }
 
-// A black cat that looks around, blinks, flicks an ear and swings its tail. Its eyes take the first color.
-function blackCat(c, t, p) {
-  const white = '#ffffff', black = '#000000', fur = '#0e0d12', soft = '#2e2b38', rim = mix(p.bg === black ? '#6d6880' : p.bg, white, 0.42);
-  const look = [0, 0, -1, -1, -1, 0, 1, 1, 1, 0][floor(t * 10) % 10], ease = (a, b) => (t > a && t < b ? sin((t - a) / (b - a) * Math.PI) : 0), shut = max(ease(0.17, 0.23), ease(0.56, 0.62), ease(0.64, 0.7)), flick = ease(0.36, 0.42) + ease(0.44, 0.5), breath = wave(t, 2) * 1.2;
-  fill(c, p.bg); shape(c, fade(c, 0, 10, 0, 210, mix(p.bg, p.b, 0.62), mix(p.bg, p.c, 0.45)), '', 0, () => c.arc(120, 108, 98, 0, TAU));
-  for (let i = 0; i < 20; i++) { c.globalAlpha = 0.3 + 0.7 * abs(wave(t, 1, rand(i))); c.fillStyle = i % 3 ? p.b : white; const a = (floor(i / 5) + 0.5 + (rand(i) - 0.5) * 0.7) * TAU / 4, r = 110 + rand(i + 20) * 46; c.fillRect(floor(120 + cos(a) * r), floor(116 + sin(a) * r), 3, 3); } c.globalAlpha = 1;
-  stitched(c, 'MEOWPURR', (s) => {
-    const tail = () => { const w = wave(t) * 10; s.moveTo(150, 222); s.bezierCurveTo(204, 236, 218, 196, 202 + w * 0.5, 166); s.bezierCurveTo(192 + w, 146, 206 + w, 130, 216 + w, 138); };
-    line(s, rim, 19, tail); line(s, fur, 16, tail);
-    shape(s, fade(s, 70, 0, 170, 0, soft, fur, fur, soft), rim, 1.8, () => { s.moveTo(92, 130); s.bezierCurveTo(66 - breath, 164, 60 - breath, 206, 66, 234); s.lineTo(174, 234); s.bezierCurveTo(180 + breath, 206, 174 + breath, 164, 148, 130); s.closePath(); });
-    for (const d of [-1, 1]) { shape(s, fade(s, 0, 170, 0, 236, fur, soft), mix(soft, white, 0.12), 1.4, () => s.ellipse(120 + d * 20, 224, 19, 13, 0, 0, TAU)); for (const x of [-6, 0, 6]) line(s, black, 1.4, () => { s.moveTo(120 + d * 20 + x, 227); s.lineTo(120 + d * 20 + x, 234); }); }
-    for (const [x, y, l] of [[104, 154, 12], [112, 160, 14], [120, 163, 16], [128, 160, 14], [136, 154, 12]]) line(s, soft, 2, () => { s.moveTo(x, y); s.quadraticCurveTo(x, y + l / 2, 120 + (x - 120) * 0.7, y + l); });
-    s.translate(look * 2, breath * 0.6);
-    for (const d of [-1, 1]) {   // ears
-      s.save(); s.translate(120 + d * 40, 58); s.rotate(d > 0 ? flick * 0.22 : 0); const at = (x) => d * x;
-      shape(s, fade(s, 0, -44, 0, 20, soft, fur), rim, 1.8, () => { s.moveTo(at(-22), -8); s.quadraticCurveTo(at(2), -38, at(18), -44); s.quadraticCurveTo(at(26), -20, at(25), 22); s.closePath(); });
-      shape(s, fade(s, 0, -34, 0, 14, '#8a4a5c', '#3a1f2b'), '', 0, () => { s.moveTo(at(-8), -8); s.quadraticCurveTo(at(6), -28, at(15), -33); s.quadraticCurveTo(at(19), -14, at(18), 8); s.closePath(); }); s.restore();
-    }
-    shape(s, fade(s, 0, 42, 0, 150, soft, fur, fur), rim, 1.8, () => { s.moveTo(120, 43); s.bezierCurveTo(160, 40, 186, 66, 186, 98); s.bezierCurveTo(186, 116, 176, 126, 180, 132); s.bezierCurveTo(160, 148, 140, 152, 120, 152); s.bezierCurveTo(100, 152, 80, 148, 60, 132); s.bezierCurveTo(64, 126, 54, 116, 54, 98); s.bezierCurveTo(54, 66, 80, 40, 120, 43); });
-    for (const x of [-12, 0, 12]) line(s, mix(soft, white, 0.12), 2, () => { s.moveTo(120 + x, 50); s.lineTo(120 + x * 0.7, 62); });
-    shape(s, '#c56a7c', black, 1.4, () => { s.moveTo(113, 119); s.quadraticCurveTo(120, 116, 127, 119); s.quadraticCurveTo(125, 126, 120, 127); s.quadraticCurveTo(115, 126, 113, 119); });
-    line(s, mix(soft, white, 0.3), 2, () => { s.moveTo(108, 134); s.quadraticCurveTo(116, 140, 120, 128); s.quadraticCurveTo(124, 140, 132, 134); });
-    for (const d of [-1, 1]) for (const [y, e] of [[122, 112], [128, 126], [134, 140]]) line(s, '#cfcad9', 1.3, () => { s.moveTo(120 + d * 40, y); s.quadraticCurveTo(120 + d * 66, y - 2, 120 + d * 90, e + wave(t, 2, 0.1 * d) * 1.6); });
-  });
-  c.save(); c.translate(look * 2, breath * 0.6);
-  for (const d of [-1, 1]) {   // the eyes have no letters on them, so they shine
-    const x = 120 + d * 31, y = 98, open = 21 * (1 - shut) + 0.6;
-    if (shut > 0.85) { line(c, p.a, 3.4, () => { c.moveTo(x - 19, y); c.quadraticCurveTo(x, y + 9, x + 19, y); }); continue; }
-    const g = c.createRadialGradient(x, y + 5, 3, x, y, 23); g.addColorStop(0, mix(p.a, '#ffe36b', 0.75)); g.addColorStop(0.55, p.a); g.addColorStop(1, mix(p.a, black, 0.42));
-    shape(c, g, black, 3, () => c.ellipse(x, y, 22, open, d * -0.12, 0, TAU));
-    c.save(); c.beginPath(); c.ellipse(x, y, 21, open, d * -0.12, 0, TAU); c.clip(); shape(c, black, '', 0, () => c.ellipse(x + look * 6, y, 7.5 + wave(t, 1) * 2, 17, 0, 0, TAU)); shape(c, white, '', 0, () => c.arc(x + look * 6 - 6, y - 9, 4.6, 0, TAU)); shape(c, white, '', 0, () => c.arc(x + look * 6 + 6, y + 8, 2, 0, TAU)); c.restore();
+// What each cell is made of, found once by painting the flowers in plain red, blue and purple: p petals, w paper, b ribbon, s stems.
+let stuff = null;
+const madeOf = () => (stuff ??= (() => { const d = look((s) => flowers(s, 0, { bg: '#000000', ink: '#000000', a: '#ff0000', b: '#0000ff', c: '#ff00ff' })); return Array.from({ length: COLS * ROWS }, (_, i) => { const [r, g, b] = d.subarray(i * 4); return g > r * 1.15 && g > b * 1.15 ? 's' : r > b * 1.7 ? 'p' : b > r * 1.7 ? 'w' : 'b'; }); })());
+// The flowers stand there, are wiped, and are typed again after "> bloom();". Petals keep falling the whole time.
+const CODE = 'while(love){tulips.bloom();}', SHADES = ':;+*%#@@', SAY = '> bloom();';
+function bouquet(c, t, p) {
+  const made = madeOf(), d = look((s) => flowers(s, t, p)), full = sheetCtx.getImageData(0, 0, S, S).data; page.data.fill(0);
+  const shown = t < 0.5 ? 2 : t < 0.58 ? 1 - (t - 0.5) / 0.08 : (t - 0.68) / 0.26, said = t < 0.5 ? 10 : t < 0.58 ? 0 : floor((t - 0.58) / 0.009);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const i = y * COLS + x, [r, g, b, a] = d.subarray(i * 4), turn = (y + x / COLS) / ROWS + (rand(i) - 0.5) * 0.07; if (a < 110 || turn > shown) continue;
+    if (t > 0.58 && shown - turn < 0.035) { type(CODE[floor(rand(i + floor(t * 60)) * CODE.length)], x * 6, y * 8, () => [255, 255, 255]); continue; }   // just typed
+    for (let v = 0; v < 8; v++) for (let u = 0; u < 6; u++) { const k = ((y * 8 + v) * S + x * 6 + u) * 4; if (full[k + 3] > 90) { for (let n = 0; n < 3; n++) page.data[k + n] = full[k + n] * 0.34; page.data[k + 3] = 255; } }
+    const ch = made[i] === 's' ? (x < 17 ? '\\' : x > 21 ? '/' : '|') : made[i] === 'w' ? CODE[(x + y * 9) % CODE.length] : made[i] === 'b' ? '01'[(x + y) % 2] : SHADES[min(7, floor((r + g + b) / 765 * 11))];
+    type(ch, x * 6, y * 8, (k) => (full[k + 3] > 90 ? [full[k] * 1.45 + 22, full[k + 1] * 1.45 + 22, full[k + 2] * 1.45 + 22] : [r, g, b]));
   }
-  c.restore();
+  const soft = rgb(p.a).map((v) => v + (255 - v) * 0.55), pale = rgb(p.bg).reduce((a, v) => a + v) > 480 ? rgb(p.ink) : rgb(p.b);
+  for (let i = 0; i < 12; i++) {   // each one falls a whole number of times, so the end meets the start
+    const u = (rand(i + 3) + t * (1 + (i % 3 === 0))) % 1, side = i % 2 ? 1 : -1, x = 117 + side * (54 + rand(i + 40) * 58) + wave(u, 1, rand(i)) * 13, y = u * 256 - 10;
+    if (x > 66 || y < 216) type("~',(~,')"[floor(t * 16 + i) % 8], x, y, () => (i % 3 ? soft : rgb(p.a)));
+  }
+  [...SAY].forEach((ch, i) => { if (i < said) type(ch, 5 + i * 6, 228, () => (i ? pale : rgb(p.c))); });
+  if (floor(t * 10) % 2 || (t > 0.56 && t < 0.7)) for (let v = 0; v < 8; v++) for (let u = 0; u < 5; u++) page.data.set([...pale, 255], ((227 + v) * S + 5 + min(10, max(0, said)) * 6 + u) * 4);
+  fill(c, p.bg); sheetCtx.putImageData(page, 0, 0); c.drawImage(sheet, 0, 0);
+}
+
+// A black cat in big square pixels, 40 x 40 of them. A firefly comes by, sits on its nose, and flies off again. Only the left
+// half of the cat is written down, the right half mirrors it. Its eyes take the first color.
+const PX = 40, block = Object.assign(document.createElement('canvas'), { width: PX, height: PX }), blockCtx = block.getContext('2d');
+const mirrored = (rows) => rows.map((row) => row + [...row].reverse().join(''));
+const CAT_HEAD = mirrored(['..HH.........', '..HkH........', '..HkkH.......', '..HpkkH......', '..HppkH......', '..HppqkHHHHHH', '..Hpqkkkhhhhh', '.Hkqkkkkkkkhk', '.Hkkkkkkkkkhk', 'Hkkkkkkkkkkkk', 'Hkkkkkkkkkkkk', 'Hkkkkkkkkkkkk',
+  'Hkkkkkkkkkkkk', 'Hkkkkkkkkkkkk', 'Hkkkkkkkkkkkk', 'Hkkkkkkkkkkkn', 'Hkkkkkkkkkkkm', '.Hkkkkkkkkmmk', '.dHkkkkkkkkkk', '...dHkkkkkkkk', '.....ddHHHHHH']);
+const CAT_BODY = mirrored(['.....Hkdddddd', '....Hkkkkdddd', '....Hkkkkkkkk', '...Hkkkkkkhkk', '...Hkkkkkkkhk', '..Hkkkkkkkkkh', '..Hkkkkkkkkkk', '..Hkkkkkkkkkk', '.Hkkkkdkkkkkk', '.Hkkkdkkkkkkk', '.Hkkkdkkkkkkd', '.Hkkkdkkkkkkd', '.HkkkdhhhhhHd', '.HkkHkkkkkkkd', '.HkkHkdkkdkkd', '..ddddddddddd']);
+function blackCat(c, t, p) {
+  const g = blockCtx, white = '#ffffff', box = (q, x, y, w = 1, h = 1) => { g.fillStyle = q; g.fillRect(Math.round(x), Math.round(y), w, h); };
+  const fur = { k: '#15121e', d: '#08060d', h: '#2c2740', H: '#544c74', p: '#d0607f', q: '#8a3b56', n: '#ff8fa8', m: '#7c7399' };
+  box(p.bg, 0, 0, PX, PX);
+  for (let i = 0; i < 16; i++) { const x = (i % 2 ? 34 : 0) + floor(rand(i + 5) * 6), y = floor(rand(i + 31) * 35), on = (floor(t * 10) + i) % 5; if (on) box(i % 3 ? p.b : white, x, y); if (on === 2 && i % 4 === 0) { box(p.b, x - 1, y, 3, 1); box(p.b, x, y - 1, 1, 3); } }
+  const moon = [0.8, 0.66, 0.52, 0.4].map((v, i) => mix(p.bg, i < 2 ? p.b : p.a, v));   // four colors, checkered where they meet
+  for (let y = 0; y < 33; y++) for (let x = 0; x < 34; x++) if (hypot(x - 16.5, y - 16) < 16.3) box(moon[min(3, floor(y / 8.5 + ((x + y) % 2) * 0.45))], x + 2, y + 1);
+  for (const [x, y, w, h] of [[31, 8, 2, 2], [4, 20, 2, 2], [18, 2, 3, 1], [32, 14, 1, 1], [5, 13, 1, 1]]) box(moon[3], x, y, w, h);
+  box(mix(p.bg, white, 0.3), 0, 37, PX, 1); box(mix(p.bg, '#000000', 0.35), 0, 38, PX, 2); for (let x = 3; x < PX; x += 8) box(mix(p.bg, white, 0.12), x, 38, 1, 2);
+
+  const nap = t > 0.4 && t < 0.62, u = t < 0.4 ? t / 0.4 : nap ? 1 : 1 - (t - 0.62) / 0.38, bob = floor(t * 6) % 2, k = u * u * (3 - 2 * u);
+  const fx = nap ? 17.5 : t < 0.4 ? -4 + 21.5 * k : 45 - 27.5 * k, fy = nap ? 15 + bob : 4 + 11 * u ** 4 + wave(t, 5) * 1.6 * (1 - u ** 4);
+  const eye = nap ? 0 : fx < 14 ? -1 : fx > 22 ? 1 : 0, blink = (t > 0.46 && t < 0.5) || (t > 0.54 && t < 0.58) || t > 0.95, flick = (t > 0.4 && t < 0.44) || (t > 0.62 && t < 0.66);
+  for (const [q, w] of [[fur.H, 5], [fur.k, 3]]) for (let i = 0; i < 20; i++) box(q, 27 + min(i, 7) - (w - 3) / 2 + Math.round(wave(t, 1) * 2.4 * (max(0, i - 7) / 12) ** 1.5), 33 - max(0, i - 6) - (w - 3) / 2, w, w);
+  sprite(g, CAT_BODY, fur, 5, 22, 1); sprite(g, flick ? ['', ...CAT_HEAD.slice(1).map((row, i) => (i < 3 ? row.slice(0, 13) + '.' + row.slice(13, 25) : row))] : CAT_HEAD, fur, 5, 1 + bob, 1);
+  for (const side of [0, 1]) {
+    const x = side ? 22 : 8, y = 10 + bob;
+    if (blink) { box(p.a, x, y + 2); box(p.a, x + 5, y + 2); box(p.a, x + 1, y + 3, 4, 1); continue; }
+    box(fur.d, x, y - 1, 6, 8); box(fur.d, x - 1, y, 8, 6); box(p.a, x + 1, y, 4, 6); box(p.a, x, y + 1, 6, 4); box(mix(p.a, '#000000', 0.28), x + 1, y, 4, 1); box(mix(p.a, '#ffe36b', 0.65), x + 1, y + 4, 4, 1); box(mix(p.a, '#ffe36b', 0.65), x + 1, y + 5, 4, 1);
+    const at = x + 2 + (nap ? (side ? -1 : 1) : eye); box('#000000', at, y + 1, 2, 4); box(white, at, y + 1); if (!nap) box(white, at - 1, y + 1);
+  }
+  for (const [y, w] of [[15, 5], [17, 4]]) { box('#a79fc4', 6 - w, y + bob, w, 1); box('#a79fc4', 30, y + bob, w, 1); }
+  if (floor(t * 30) % 3) { box(mix(p.b, white, 0.25), fx, fy - 1, 3, 3); } box(white, fx + 1, fy);
+  c.imageSmoothingEnabled = false; c.drawImage(block, 0, 0, S, S); c.imageSmoothingEnabled = true;
 }
 
 const HEART = ['..aa...aa..', '.aaaa.aaaa.', 'awwaaaaaaaa', 'awaaaaaaaaa', 'aaaaaaaaaaa', '.aaaaaaaaa.', '..aaaaaaa..', '...aaaaa...', '....aaa....', '.....a.....'];
@@ -191,7 +200,7 @@ export const READY = [
     sprite(c, CAT, { a: p.ink, p: '#ff8ad1', e: blink ? p.ink : p.a, n: '#ffffff', o: '#ff8ad1' }, 36, 34 + bob, 14);
     if (blink) { c.fillStyle = '#fff'; c.fillRect(64, 120 + bob, 14, 4); c.fillRect(162, 120 + bob, 14, 4); }
     if (t > 0.55 && t < 0.92) popped(c, 'meow', 176, 26, 30, '#ffffff', p.ink, 3); } },
-  { id: 'blackcat', name: 'Black cat', group: 'cute', secs: 4, fps: 15, pal: 3, draw: blackCat },
+  { id: 'blackcat', name: 'Black cat', group: 'cute', secs: 5, fps: 12, pal: 3, draw: blackCat },
   { id: 'ghost', name: 'Ghost', group: 'cute', secs: 1.6, pal: 1, draw(c, t, p) {
     fill(c, p.bg); for (let i = 0; i < 26; i++) { c.fillStyle = [p.a, p.b, p.c][i % 3]; const on = (i + floor(t * 4)) % 4; if (on) c.fillRect(floor(rand(i) * 58) * 4, floor(rand(i + 50) * 58) * 4, on === 1 ? 8 : 4, on === 1 ? 8 : 4); }
     const y = 30 + wave(t) * 10, m = { a: '#ffffff', e: p.ink, o: '#ff8ad1', m: p.ink }; sprite(c, [...GHOST, ...FEET[floor(t * 6) % 2]], m, 36, y, 14); } },
@@ -208,7 +217,7 @@ export const READY = [
     fill(c, p.bg); const y = 44 + floor(wave(t, 2) * 2) * 4; sprite(c, DUCK, { y: '#ffd800', e: '#111', o: '#ff7a1a', w: '#ffb800' }, 38 + floor(wave(t) * 3) * 4, y, 14);
     for (let r = 0; r < 3; r++) { c.fillStyle = [p.a, p.c, p.ink][r]; for (let x = 0; x < 62; x++) { const top = 172 + r * 22 + floor(sin(TAU * (x / 30 + t * (r % 2 ? 1 : -1) + r * 0.3)) * 2) * 4; c.fillRect(x * 4, top, 4, S - top); } } } },
 
-  { id: 'bouquet', name: 'Tulip bouquet', group: 'flowers', secs: 4, fps: 15, pal: 6, draw: bouquet },
+  { id: 'bouquet', name: 'Tulip bouquet', group: 'flowers', secs: 6, fps: 12, pal: 6, draw: bouquet },
   { id: 'daisy', name: 'Daisy', group: 'flowers', secs: 3, pal: 3, draw(c, t, p) {
     fill(c, p.bg); for (let r = 200; r > 0; r -= 40) { c.fillStyle = (r / 40) % 2 ? p.c : p.bg; c.beginPath(); c.arc(120, 120, r + ((t * 80) % 80) - 40, 0, TAU); if (r + ((t * 80) % 80) > 40) c.fill(); }
     c.save(); c.translate(120, 120); c.rotate(t * TAU / 8); for (let i = 0; i < 8; i++) { c.rotate(TAU / 8); c.fillStyle = '#fff'; c.strokeStyle = p.ink; c.lineWidth = 5; c.beginPath(); c.ellipse(0, -62, 27, 40, 0, 0, TAU); c.fill(); c.stroke(); } c.restore();

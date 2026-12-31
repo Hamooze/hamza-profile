@@ -5,8 +5,8 @@
 #include "selftest_clip.h"   // TEST_CLIP, TEST_ID, TEST_CRC: any clip saved by the website
 
 struct Fake { char id[17]; uint32_t size, crc; int kind; };      // kind 0 is the real animation, others are made-up photos
-static Fake fakes[10]; static int fakeCount = 0;
-static volatile int offered[10], offeredCount = 0, playing_ = -1, favorite_ = -1, rev_ = 1;
+static Fake fakes[12]; static int fakeCount = 0;
+static volatile int offered[12], listed[12], offeredCount = 0, playing_ = -1, favorite_ = -1, rev_ = 1;
 static volatile uint32_t hangUpAfter = 0, firstByte = 0, clipRequests = 0, hangUpIdle = 0;
 static volatile bool damage = false;
 static String lastBody;
@@ -29,6 +29,7 @@ static int addFake(uint32_t size) {
 static void offer(std::initializer_list<int> list, int play, int fav = -1) {   // in the order the real website uses
   int n = 0; if (play >= 0) offered[n++] = play; if (fav >= 0 && fav != play) offered[n++] = fav;
   for (int i : list) if (i != play && i != fav) offered[n++] = i;
+  n = 0; for (int i : list) listed[n++] = i;                                    // and as the page shows them
   offeredCount = n; if (play != playing_) rev_ = rev_ + 1; playing_ = play; favorite_ = fav;
 }
 
@@ -50,6 +51,7 @@ static void fakeSite(void *) {
         String r = "{\"play\":" + (playing_ < 0 ? String("null") : "\"" + String(fakes[playing_].id) + "\"") + ",\"favorite\":" + (favorite_ < 0 ? String("null") : "\"" + String(fakes[favorite_].id) + "\"") +
                    ",\"rev\":" + rev_ + ",\"poll\":2,\"clips\":[";
         for (int i = 0; i < offeredCount; i++) { Fake &f = fakes[offered[i]]; r += String(i ? "," : "") + "{\"id\":\"" + f.id + "\",\"size\":" + f.size + ",\"crc\":" + f.crc + "}"; }
+        r += "],\"order\":["; for (int i = 0; i < offeredCount; i++) r += String(i ? "," : "") + "\"" + fakes[listed[i]].id + "\"";
         r += "]}"; c.printf("HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n%s", r.length(), r.c_str());
       } else {
         clipRequests = clipRequests + 1;
@@ -95,7 +97,7 @@ static void selftest(void *) {
   delay(1500);
   WiFi.mode(WIFI_AP); WiFi.softAP("Keychain-test", apPass.c_str());
   String keepSite = site; site = "http://" + WiFi.softAPIP().toString() + ":8080";
-  addFake(0); for (int i = 1; i <= 5; i++) addFake(18000 + i * 9000); for (int i = 6; i <= 9; i++) addFake((i == 6 ? 32 : 31) * 65536 - i);   // the tests leave 3 blocks alone, so three of 32 would not fit here
+  addFake(0); for (int i = 1; i <= 5; i++) addFake(18000 + i * 9000); for (int i = 6; i <= 9; i++) addFake((i == 6 ? 32 : 31) * 65536 - i); addFake(48 * 65536); addFake(46 * 65536 - 5);   // the tests leave 3 blocks alone, so three of 32 would not fit here
   xTaskCreatePinnedToCore(fakeSite, "site", 8192, nullptr, 2, nullptr, 0); delay(500);
   bool changed; uint32_t t;
   forgetAll(); playId[0] = lastId[0] = 0;
@@ -135,6 +137,21 @@ static void selftest(void *) {
   site = real; site_.close();
   check("back online: the website hears about it and does not undo it", syncOnce(changed) && !changed && onScreen(3) && playing_ == 3);
   offer({0, 1, 2, 3, 4, 5}, 2, 3); check("a new choice on the website wins", syncOnce(changed) && changed && onScreen(2) && !pick[0]);
+
+  Serial.println("[test] -- previous and next");
+  t = millis(); step(1); Serial.printf("[test] next one in %lu ms\n", millis() - t); check("next", onScreen(3)); step(1); step(1); check("and on to the last", onScreen(5));
+  step(1); check("after the last comes the first", onScreen(0)); step(-1); check("before the first comes the last", onScreen(5)); step(-3); check("three at once", onScreen(2));
+  check("the website hears about it", syncOnce(changed) && !changed && onScreen(2) && playing_ == 2);
+  tapped(2, 1); check("one tap on switch 2: next", onScreen(3)); tapped(1, 1); check("one tap on switch 1: previous", onScreen(2));
+  tapped(1, 1); tapped(1, 2); check("a double tap on switch 1: the favorite", onScreen(3)); tapped(2, 2); check("a double tap on switch 2: and back", onScreen(1)); tapped(2, 1);
+  forget(findSaved(fakes[3].id)); step(1); check("one that has not arrived is left out", onScreen(4)); step(-1); check("  both ways", onScreen(2));
+
+  Serial.println("[test] -- the biggest clips");
+  forgetAll(); site_.close();
+  offer({0, 10, 11}, 10); t = millis(); check("a 3 MB clip downloads", syncOnce(changed) && onScreen(10)); Serial.printf("[test] in %lu ms\n", millis() - t); delay(300);
+  offer({0, 10, 11}, 11); check("another one, while the first plays", syncOnce(changed) && onScreen(11) && isHere(fakes[10].id)); delay(300);
+  bool quick = true; for (int i = 0; i < 12; i++) { quick &= jump(fakes[i % 2 ? 11 : 10].id); delay(i < 6 ? 250 : 0); } check("back and forth between them", quick && onScreen(11));
+  t = millis(); jump(fakes[10].id); Serial.printf("[test] switched to a 3 MB clip in %lu ms, free psram %u\n", millis() - t, ESP.getFreePsram()); delay(300);
 
   Serial.println("[test] -- running out of room");
   forgetAll(); site_.close();

@@ -32,7 +32,7 @@ test('crc32 matches the standard check value', () => assert.equal(crc32(Buffer.f
 
 test('a new keychain registers, gets an upload, and is told to play it', async () => {
   const { call, sync } = setup();
-  assert.deepEqual(await (await sync()).json(), { clip: null, play: null, favorite: null, rev: 0, clips: [], poll: 15 });
+  assert.deepEqual(await (await sync()).json(), { clip: null, play: null, favorite: null, rev: 0, clips: [], order: [], poll: 15 });
   const c = clip(), up = await (await call('POST', '/api/upload?name=Cat', { body: c })).json();
   assert.equal(up.clips[0].name, 'Cat');
   const told = (await (await sync({ playing: 'x' })).json()).clip;
@@ -78,7 +78,7 @@ test('damaged, oversized and wrong-size clips are refused', async () => {
   assert.equal((await call('POST', '/api/upload', { body: c.subarray(0, 900) })).status, 400);
   assert.equal((await call('POST', '/api/upload', { body: 'hello there, not a clip at all' })).status, 400);
   assert.equal((await call('POST', '/api/upload', { body: clip(128, 128) })).status, 409);
-  assert.equal((await call('POST', '/api/upload', { body: Buffer.alloc(2 * 1024 * 1024 + 1) })).status, 400);
+  assert.equal((await call('POST', '/api/upload', { body: Buffer.alloc(3 * 1024 * 1024 + 1) })).status, 400);
   const lies = Buffer.from(c); lies.writeUInt32LE(0xffffffff, 16);
   assert.throws(() => readClip(lies));
 });
@@ -305,4 +305,110 @@ test('the folder store only replaces what it was told to expect', async () => {
     assert.equal(await s.get('x/y'), null); assert.equal(await s.put('x/y', b('1'), 'nope'), false); assert.equal(await s.put('x/y', b('1'), null), true); assert.equal(await s.put('x/y', b('2'), null), false);
     const { tag } = await s.get('x/y'); assert.equal(await s.put('x/y', b('2'), tag), true); assert.equal(await s.put('x/y', b('3'), tag), false); assert.equal((await s.get('x/y')).body.toString(), '2'); assert.equal(await s.put('x/y', b('4')), true);
   } finally { await rm(dir, { recursive: true }); }
+});
+
+// ---- four digits instead of a long code
+const digits = (n) => ({ body: JSON.stringify({ code: n }), key: null });
+const other = (code, k = 1) => String((Number(code) + k) % 10000).padStart(4, '0');
+
+test('typing the four digits connects a phone with a key of its own, once', async () => {
+  const { store, call, sync } = setup(); await sync();
+  const { code, secs } = await (await call('POST', '/api/code', { body: '{}' })).json();
+  assert.match(code, /^[0-9]{4}$/); assert.equal(secs, 60);
+  const { key } = await (await call('POST', '/api/pair', digits(code))).json();
+  assert.match(key, /^aabbccddeeff\.[a-f0-9]{32}$/); assert.notEqual(key, KEY);
+  assert.equal((await call('GET', '/api/state', { key })).status, 200);
+  assert.equal((await call('POST', '/api/upload', { key, body: clip() })).status, 200);
+  assert.equal((await call('POST', '/api/pair', digits(code))).status, 404, 'a code works once');
+  assert.equal((await call('GET', '/api/state')).status, 200, 'phones that scanned the old code stay connected');
+  assert.ok(![...store.m.values()].some((v) => v.includes(key.slice(13))), 'the phone key itself is never stored');
+});
+
+test('a phone cannot act as the keychain', async () => {
+  const { call, sync } = setup(); await sync();
+  const { code } = await (await call('POST', '/api/code', { body: '{}' })).json(), { key } = await (await call('POST', '/api/pair', digits(code))).json();
+  for (const p of ['/api/sync', '/api/code', '/api/key']) assert.equal((await call('POST', p, { key, body: JSON.stringify({ key: 'e'.repeat(32) }) })).status, 403, p);
+  assert.equal((await call('POST', '/api/code', { key: BAD, body: '{}' })).status, 403);
+  assert.equal((await call('POST', '/api/code', { key: null, body: '{}' })).status, 401);
+});
+
+test('five wrong guesses end a code, even when they all arrive at once on different servers', async () => {
+  for (const together of [false, true]) {
+    const clock = { t: 1e12 }, store = memory(), cache = memoryCache(), servers = Array.from({ length: 6 }, () => createApp(store, { now: () => clock.t, cache }));
+    const ask = (n, path, body, key) => servers[n % 6](new Request('http://x' + path, { method: 'POST', body: JSON.stringify(body), headers: key ? { authorization: `Bearer ${key}` } : {} }));
+    await ask(0, '/api/sync', { w: 240, h: 240 }, KEY);
+    const { code } = await (await ask(0, '/api/code', {}, KEY)).json(), wrong = (i) => ask(i, '/api/pair', { code: other(code, i + 1) });
+    let said;
+    if (together) said = await Promise.all(Array.from({ length: 40 }, (_, i) => wrong(i)));
+    else { said = []; for (let i = 0; i < 7; i++) said.push(await wrong(i)); }
+    assert.equal(said.filter((r) => r.status === 403).length, 4, 'four times "tries left"');
+    assert.equal(said.filter((r) => r.status === 200).length, 0);
+    assert.equal((await ask(3, '/api/pair', { code })).status, 404, 'the right one comes too late');
+    const again = await (await ask(1, '/api/code', {}, KEY)).json();
+    assert.equal((await ask(2, '/api/pair', { code: again.code })).status, 200, 'a new code works');
+  }
+});
+
+test('a code runs out, a new one replaces it, and nonsense is refused', async () => {
+  const { call, sync, clock } = setup(); await sync();
+  const get = async () => (await (await call('POST', '/api/code', { body: '{}' })).json()).code;
+  const first = await get(); clock.t += 76000;
+  assert.equal((await call('POST', '/api/pair', digits(first))).status, 404);
+  const second = await get(); let third = await get(); while (third === second) third = await get();
+  assert.equal((await call('POST', '/api/pair', digits(second))).status, 403);
+  for (const bad of ['', '123', '12345', 'abcd', null, {}, '１２３４']) assert.equal((await call('POST', '/api/pair', digits(bad))).status, 400);
+  assert.equal((await call('POST', '/api/pair', { key: null, body: 'null' })).status, 400);
+  assert.equal((await call('POST', '/api/pair', digits(third))).status, 200);
+});
+
+test('guessing while no code is showing never reaches the storage', async () => {
+  const { store, call, sync, clock } = setup(); await sync();
+  const { code } = await (await call('POST', '/api/code', { body: '{}' })).json(); await call('POST', '/api/pair', digits(code)); clock.t += 1e6;
+  let used = 0; const { get, put } = store; store.get = (k) => { used++; return get(k); }; store.put = (...a) => { used++; return put(...a); };
+  for (let i = 0; i < 50; i++) assert.equal((await call('POST', '/api/pair', digits(other(code, i)))).status, 404);
+  assert.equal(used, 0);
+});
+
+test('two keychains showing a code at once each get their own phone', async () => {
+  const { call } = setup(), K2 = '001122334455.' + 'c'.repeat(32), body = JSON.stringify({ w: 240, h: 240 });
+  for (const key of [KEY, K2]) await call('POST', '/api/sync', { key, body });
+  const [a, b] = await Promise.all([KEY, K2].map(async (key) => (await (await call('POST', '/api/code', { key, body: '{}' })).json()).code));
+  assert.notEqual(a, b);
+  assert.ok((await (await call('POST', '/api/pair', digits(b))).json()).key.startsWith('001122334455.'));
+  assert.ok((await (await call('POST', '/api/pair', digits(a))).json()).key.startsWith('aabbccddeeff.'));
+});
+
+test('the keychain hears that a phone connected, and a reset disconnects every phone', async () => {
+  const { call, sync } = setup(); assert.equal((await (await sync()).json()).hi, undefined);
+  const { code } = await (await call('POST', '/api/code', { body: '{}' })).json(), { key } = await (await call('POST', '/api/pair', digits(code))).json();
+  const { hi, poll } = await (await sync()).json(); assert.ok(hi); assert.equal(poll, 2);
+  await call('GET', '/api/state', { key }); await call('POST', '/api/upload', { key, body: clip() });
+  assert.equal((await (await sync()).json()).hi, hi, 'and only once');
+  const fresh = 'aabbccddeeff.' + 'd'.repeat(32);
+  assert.equal((await call('POST', '/api/key', { body: JSON.stringify({ key: 'd'.repeat(32) }) })).status, 200);
+  assert.equal((await call('GET', '/api/state', { key })).status, 403);
+  assert.equal((await call('GET', '/api/state', { key: fresh })).status, 200);
+});
+
+test('a phone that just connected is let in by a server whose cache has not heard of it', async () => {
+  const { store, call, sync } = setup(); await sync();
+  const late = createApp(store, { cache: { ...memoryCache(), get: async (k) => (k.endsWith('phones.json') ? { phones: [], v: 0 } : null) } });
+  const { code } = await (await call('POST', '/api/code', { body: '{}' })).json(), { key } = await (await call('POST', '/api/pair', digits(code))).json();
+  assert.equal((await late(new Request('http://x/api/state', { headers: { authorization: `Bearer ${key}` } }))).status, 200);
+});
+
+// ---- the switches
+test('previous and next follow the order on the page, whatever is playing', async () => {
+  const { call, sync, upload } = setup(); await sync();
+  const a = await upload(1), b = await upload(2), c = await upload(3); await call('POST', '/api/select?id=' + a); await call('POST', '/api/favorite?id=' + b);
+  const said = await (await sync()).json();
+  assert.deepEqual(said.order, [c, b, a]); assert.deepEqual((await (await call('GET', '/api/state')).json()).clips.map((x) => x.id), said.order);
+  assert.deepEqual(said.clips.map((x) => x.id), [a, b, c], 'the playing one is still fetched first');
+});
+
+test('tapping through the clips all day does not write to storage', async () => {
+  const { store, clock, call, sync, upload } = setup(); await sync(); const ids = [await upload(1), await upload(2), await upload(3)], { rev } = await (await sync()).json();
+  let writes = 0; const { put } = store; store.put = (...a) => { writes++; return put(...a); };
+  for (let i = 0; i < 500; i++) { clock.t += 3000; const id = ids[i % 3]; assert.equal((await (await sync({ pick: id, rev, playing: id })).json()).play, id); }
+  assert.equal(writes, 0); assert.equal((await (await call('GET', '/api/state')).json()).current, ids[499 % 3]);
 });

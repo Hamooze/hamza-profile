@@ -1,7 +1,9 @@
 // Turns whatever the person picked into small frames, then into a clip the keychain can play.
 import { openGif } from './gif.js';
 
-export const MAX_CLIP = 2 * 1024 * 1024;
+const MB = 1024 * 1024;
+export const MAX_FILE = 10 * MB;   // what can be picked. It is made small here on the phone and never sent whole.
+export const MAX_CLIP = 3 * MB;    // the most the keychain can take, because it holds the old clip and the new one at once
 export const MAX_SECONDS = 15;
 const VIDEO_FPS = 15, MAX_FRAMES = 300;
 
@@ -17,6 +19,7 @@ function shrink(source, w, h, target) {
 }
 
 export async function openMedia(file, screen, { start = 0, onProgress = () => {} } = {}) {
+  if (file.size > MAX_FILE) throw new Error('That file is too big. Pick one under 10 MB.');
   const target = Math.max(screen.w, screen.h);
   const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
   if (String.fromCharCode(...head) === 'GIF8') {
@@ -84,9 +87,10 @@ const jpeg = (canvas, q) => new Promise((r) => canvas.toBlob(async (b) => r(new 
 
 export async function makeClip(media, screen, crop, onProgress = () => {}) {
   const c = canvasOf(screen.w, screen.h), ctx = c.getContext('2d', { alpha: false });
-  // Best quality first. If it does not fit, drop to every second or third frame before going blurry.
-  const tries = [[media.kind === 'art' ? 0.9 : 0.82, 1], [0.7, 1], [0.7, 2], [0.55, 2], [0.5, 3], [0.35, 4]];
-  for (const [q, every] of tries) {
+  // Best quality first, but only as long as three clips like it fit on the keychain. Then a little less quality, and only
+  // then every second or third frame.
+  const tries = [[media.kind === 'art' ? 0.9 : 0.82, 1, 2 * MB], [0.7, 1], [0.55, 1], [0.7, 2], [0.5, 2], [0.5, 3], [0.35, 4]];
+  for (const [q, every, most = MAX_CLIP] of tries) {
     const parts = [], times = [];
     let size = 16, over = false;
     for (let i = 0; i < media.frames.length; i++) {
@@ -104,7 +108,7 @@ export async function makeClip(media, screen, crop, onProgress = () => {}) {
       if (prev && prev.length === j.length && prev.every((v, n) => v === j[n])) { times[times.length - 1] += f.ms; continue; }
       parts.push(j); times.push(f.ms); size += 8 + j.length;
       onProgress((i + 1) / media.frames.length);
-      if (size > MAX_CLIP) { over = true; break; }
+      if (size > most) { over = true; break; }
     }
     if (over) continue;
     const out = new Uint8Array(size), dv = new DataView(out.buffer);

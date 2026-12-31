@@ -20,10 +20,11 @@ static const int BOOT = 0;                            // the small button on the
 static const int LIGHT = 8;                           // D9: where the screen's BL pin goes, so that sleeping can turn its light off
 static const uint32_t CLICK_GAP = 350, HOLD = 2000;   // presses closer together than this count as one go; longer is a hold
 static const uint32_t SETUP_CODE = 60000;             // the add-a-phone code gives way to the clip after this
-static const uint32_t SITE_CODE = 45000;              // and the website code after this
+static const uint32_t CODE_WAIT = 35000;              // how long to try to get the page code before giving up
 static const uint32_t SETUP_LIMIT = 10 * 60000;       // the setup Wi-Fi turns itself off after this, to save the battery
 static const uint32_t LOOK_ASKED = 20000;             // how long to look for a phone before saying there is none
 static const uint32_t LOOK_ADDED = 180000;            // and after adding one: time to go and switch its hotspot on
+static const uint32_t LOOK_NUDGED = 20000;            // and this long after a tap
 static const uint32_t LOOK_HARD = 90000;              // keep looking this long after losing a phone or starting up
 static const uint32_t PIECE = 512 * 1024;             // clips fetched ahead of time come in pieces, with a check-in between
 static const int MAX_PHONES = 6;
@@ -51,6 +52,8 @@ static String site, deviceId, apName, apPass;
 static char deviceKey[33] = "";                       // fixed size: it can change while the code is being drawn
 static char pick[17] = ""; static int pickRev = -1;   // a switch made here, for the website to hear about
 static int libraryRev = -1;
+static char order[MAX_LIST][17] = {};                 // the clips as the page lists them, for going to the previous and next one
+static volatile bool nudge = false;                   // someone is holding it, so have a quiet look for the hotspot
 
 static void startTimer(volatile uint32_t &t, uint32_t ms) { t = (millis() + ms) | 1; }
 static bool running(volatile uint32_t &t) {           // switches itself off, so it stays right after weeks of running
@@ -61,6 +64,13 @@ static bool past(uint32_t t) { return (int32_t)(millis() - t) >= 0; }
 static void note(const char *a, const char *b, uint32_t ms = 6000) { noteA = a; noteB = b; noteSeq = noteSeq + 1; startTimer(noteUntil, ms); }
 // A line along the bottom of the clip, for things that need no more than a glance.
 static void toast(const char *text, uint32_t ms = 2500) { toastText = text; startTimer(toastUntil, ms); toastSeq = toastSeq + 1; Serial.printf("[toast] %s\n", text); }
+static const char *any(std::initializer_list<const char *> l) { return l.begin()[esp_random() % l.size()]; }   // so it does not always say the same thing
+
+// The page code: four digits that the website makes up. They work once, for about a minute. Empty while asking for them.
+static char pageCode[5] = "";
+static volatile bool wantCode = false; static volatile int codeSeq = 0; static volatile uint32_t codeLasts = 1;
+static void askCode() { pageCode[0] = 0; codeSeq = codeSeq + 1; startTimer(codeUntil, CODE_WAIT); showCode = wantCode = true; if (!online) asked = true; }
+static void closeCode() { codeUntil = 0; showCode = wantCode = false; }
 
 // ---------------------------------------------------------------- the phones it knows
 
@@ -84,34 +94,82 @@ static void addPhone(const String &name, const String &pass) {   // newest first
 
 static int drawMcu(JPEGDRAW *d) { lcd.pushImage(d->x, d->y, d->iWidth, d->iHeight, (lgfx::swap565_t *)d->pPixels); return 1; }
 
+static const uint32_t PINK = 0xFF5FC4u, LIME = 0xB8FF2Eu, NIGHT = 0x1D1140u;
+
 static void message(const char *a, const char *b, const String &qr) {
   if (!lcdOk) return;
-  int w = lcd.width(), h = lcd.height(), side = min(w, h) * (sc.round ? 66 : 80) / 100;
-  lcd.fillScreen(TFT_WHITE);
-  lcd.setTextColor(TFT_BLACK, TFT_WHITE); lcd.setTextDatum(textdatum_t::middle_center); lcd.setFont(&fonts::Font2);
+  int w = lcd.width(), h = lcd.height(), side = min(w, h) * (sc.round ? 66 : 80) / 100; uint32_t back = qr.length() ? 0xFFFFFFu : PINK;
+  lcd.fillScreen(back);
+  lcd.setTextColor(0x000000u, back); lcd.setTextDatum(textdatum_t::middle_center); lcd.setFont(&fonts::Font2);
   if (qr.length()) lcd.qrcode(qr, (w - side) / 2, (h - side) / 2, side, 1);
   lcd.drawString(a, w / 2, qr.length() ? (h - side) / 2 - 11 : h / 2 - 10);
   lcd.drawString(b, w / 2, qr.length() ? (h + side) / 2 + 11 : h / 2 + 10);
 }
-static String codeUrl() { return site + "/#" + deviceId + "." + deviceKey; }
-
-// Shown until the first clip arrives: a face that looks around.
-static void hello() {
-  static uint32_t due = 0; static int step = 0;
-  if (!lcdOk || !past(due)) { delay(20); return; }
-  int w = lcd.width(), h = lcd.height(), look = (int[]){0, 0, 1, 1, 0, -1, -1, 0}[step % 8] * w / 24; bool blink = step % 8 == 4;
-  lcd.startWrite();
-  if (!step) lcd.fillScreen(lcd.color565(255, 95, 196));
+// The pink guy. He looks left and right, blinks, or sleeps.
+enum Eyes { OPEN, BLINK, ASLEEP };
+static void face(int look, Eyes eyes) {
+  int w = lcd.width(), h = lcd.height(), y = h * 2 / 5, r = w / 9;
   for (int s = -1; s <= 1; s += 2) {
-    int x = w / 2 + s * w / 6, y = h * 2 / 5;
-    lcd.fillCircle(x, y, w / 9, blink ? lcd.color565(255, 95, 196) : TFT_WHITE);
-    if (blink) lcd.fillRect(x - w / 9, y - 3, w * 2 / 9, 6, TFT_BLACK); else lcd.fillCircle(x + look, y, w / 18, TFT_BLACK);
+    int x = w / 2 + s * w / 6;
+    lcd.fillCircle(x, y, r, eyes == OPEN ? 0xFFFFFFu : PINK);
+    if (eyes == OPEN) lcd.fillCircle(x + look * w / 24, y, w / 18, 0x000000u);
+    else if (eyes == BLINK) lcd.fillRect(x - r, y - 3, r * 2, 6, 0x000000u);
+    else lcd.fillArc(x, y - r / 4, r, r - 6, 20, 160, 0x000000u);
   }
-  lcd.fillArc(w / 2, h * 11 / 20, w / 9, w / 9 - 6, 20, 160, TFT_BLACK);
-  lcd.setTextColor(TFT_BLACK, lcd.color565(255, 95, 196)); lcd.setTextDatum(textdatum_t::middle_center); lcd.setFont(&fonts::Font2);
-  lcd.drawString("press switch 2", w / 2, h * 9 / 10);
+  if (eyes == ASLEEP) lcd.fillCircle(w / 2, h * 13 / 20, w / 26, 0x000000u);
+  else lcd.fillArc(w / 2, h * 11 / 20, r, r - 6, 20, 160, 0x000000u);
+}
+static void caption(const char *text, int y) {
+  lcd.setTextColor(0x000000u, PINK); lcd.setTextDatum(textdatum_t::middle_center); lcd.setFont(&fonts::Font2);
+  lcd.drawString(text, lcd.width() / 2, y);
+}
+
+// He is there until the first clip arrives, and while the page code is on its way. He wipes the screen when he takes over
+// from something else, and a toast goes in the bottom line.
+static void hello(bool fresh, const char *line) {
+  static uint32_t due = 0; static int step = 0; static const char *shown = "";
+  const char *say = running(toastUntil) ? toastText : line;
+  if (fresh) step = 0;
+  if (!lcdOk || (!fresh && say == shown && !past(due))) { delay(20); return; }
+  int w = lcd.width(), h = lcd.height(); bool blink = step % 8 == 4;
+  lcd.startWrite();
+  if (!step) lcd.fillScreen(PINK);
+  face((int[]){0, 0, 1, 1, 0, -1, -1, 0}[step % 8], blink ? BLINK : OPEN);
+  if (say != shown) lcd.fillRect(0, h * 9 / 10 - 9, w, 18, PINK);   // the lines differ in length
+  caption(say, h * 9 / 10); shown = say;
   lcd.endWrite();
   step++; due = millis() + (blink ? 140 : 600);
+}
+static void nightNight() {
+  int w = lcd.width(), h = lcd.height();
+  lcd.fillScreen(PINK); face(0, ASLEEP);
+  caption(any({"nighty night", "brb, dreaming in pixels", "sudo sleep", "going dark, mwah", "bye, i'm a sleepy boi"}), h * 81 / 100);
+  caption("press switch 1 to wake me", h * 9 / 10);
+  for (int i = 0; i < 3; i++) { delay(330); lcd.setFont(i < 2 ? &fonts::Font2 : &fonts::Font4); lcd.drawString("Z", w * (72 + i * 8) / 100, h * (24 - i * 7) / 100); }
+  delay(520);
+}
+
+// The four digits, with a bar that shrinks as their time runs out.
+static int barWas = 0;
+static void codeScreen() {
+  Serial.printf("[screen] page code %s\n", pageCode); barWas = 0;
+  if (!lcdOk) return;
+  int w = lcd.width(), h = lcd.height(), tw = w * 19 / 100, th = w * 28 / 100, gap = w * 3 / 100, x = (w - tw * 4 - gap * 3) / 2, y = (h - th) / 2;
+  int at = site.indexOf("://"); String where = at < 0 ? site : site.substring(at + 3);
+  lcd.startWrite(); lcd.fillScreen(NIGHT); lcd.setTextDatum(textdatum_t::middle_center);
+  lcd.setFont(&fonts::Font2); lcd.setTextColor(PINK, NIGHT); lcd.drawString(where, w / 2, h * 17 / 100);
+  lcd.setTextColor(0xFFFFFFu, NIGHT); lcd.drawString("type me on the page", w / 2, h * 75 / 100);
+  lcd.setFont(w < 200 ? &fonts::Font4 : &fonts::Font7); lcd.setTextColor(NIGHT, LIME);
+  for (int i = 0; i < 4; i++, x += tw + gap) { lcd.fillRect(x + 4, y + 4, tw, th, PINK); lcd.fillRect(x, y, tw, th, LIME); char d[2] = {pageCode[i], 0}; lcd.drawString(d, x + tw / 2, y + th / 2); }
+  lcd.endWrite();
+}
+static void codeBar() {
+  if (!lcdOk) return;
+  int w = lcd.width(), y = lcd.height() * 85 / 100, whole = w * 60 / 100, x = (w - whole) / 2, left = (int32_t)(codeUntil - millis());
+  int is = constrain((int)((int64_t)whole * left / (int32_t)codeLasts), 0, whole);
+  if (is == barWas) return;
+  if (is > barWas) lcd.fillRect(x, y, is, 6, PINK); else lcd.fillRect(x + is, y, barWas - is, 6, NIGHT);
+  barWas = is;
 }
 
 static void player() {
@@ -120,23 +178,24 @@ static void player() {
   static uint32_t at = 0, due = 0, frames = 0, bad = 0, busy = 0, since = 0;
 
   bool code = running(codeUntil), clip = now || nextUp;
-  if (!code) showCode = false;
+  if (!code) showCode = wantCode = false;
   int n = running(noteUntil) ? 4 : setupMode && (code || !clip) ? 1 : showCode && !setupMode ? 2 : !clip ? 3 : 0;
-  int seen = n == 4 ? 100 + noteSeq : n;
-  if (seen != notice) {
+  int seen = n == 4 ? 100 + noteSeq : n == 2 ? -10 - codeSeq : n; bool fresh = seen != notice;
+  if (fresh) {
     notice = seen; still = false; frame = 0; band = false; if (lcdOk) lcd.clearClipRect();   // the code needs the whole screen
-    if (n == 1) message("Scan to add your phone", apName.c_str(), "WIFI:T:WPA;S:" + apName + ";P:" + apPass + ";;");
-    if (n == 2) message("Scan to open the page", "", codeUrl());
+    if (n == 1) message("scan me with your camera", apName.c_str(), "WIFI:T:WPA;S:" + apName + ";P:" + apPass + ";;");
+    if (n == 2 && pageCode[0]) codeScreen();
     if (n == 4) message(noteA, noteB, "");
     static const char *names[] = {"clip", "add-a-phone code", "website code", "hello", ""};
     if (n == 4) Serial.printf("[screen] \"%s / %s\"\n", noteA, noteB); else Serial.printf("[screen] %s\n", names[n]);
     if (!n && lcdOk) lcd.fillScreen(TFT_BLACK);
   }
-  if (n == 3) return hello();
-  if (n) { delay(30); return; }
+  if (n == 3) return hello(fresh, "hold switch 2 for a code");
+  if (n == 2 && !pageCode[0]) return hello(fresh, online ? "cooking up a code..." : "looking for your hotspot...");
+  if (n) { if (n == 2) codeBar(); delay(30); return; }
   if (nextUp) {
     Playing *p = __atomic_exchange_n(&nextUp, (Playing *)nullptr, __ATOMIC_ACQ_REL);
-    if (now) { free(now->mem); delete now; }
+    if (now) { leaveRoom(now->mem); delete now; }
     now = p; frame = 0; still = false; due = millis();
     Serial.printf("[play] %s\n", now->id);
   }
@@ -219,6 +278,10 @@ static bool askSite(Want &w) {
   w = Want();
   copyId(w.play, cJSON_GetObjectItem(j, "play")); copyId(w.fav, cJSON_GetObjectItem(j, "favorite"));
   if (cJSON *r = cJSON_GetObjectItem(j, "rev")) w.rev = r->valueint;
+  if (cJSON *hi = cJSON_GetObjectItem(j, "hi")) {      // changes when someone typed the code
+    static double last = 0; bool now = hi->valuedouble != last; last = hi->valuedouble;
+    if (now && showCode) { closeCode(); toast(any({"hi new phone!", "new phone, who dis?", "besties now!"}), 4000); }
+  }
   if (cJSON *p = cJSON_GetObjectItem(j, "poll")) w.poll = constrain(p->valueint, 1, 600);
   cJSON *c; cJSON_ArrayForEach(c, cJSON_GetObjectItem(j, "clips")) {
     cJSON *size = cJSON_GetObjectItem(c, "size"), *crc = cJSON_GetObjectItem(c, "crc");
@@ -226,8 +289,25 @@ static bool askSite(Want &w) {
     Clip &to = w.list[w.n]; copyId(to.id, cJSON_GetObjectItem(c, "id"));
     if (to.id[0] && cJSON_IsNumber(size) && cJSON_IsNumber(crc)) { to.size = (uint32_t)size->valuedouble; to.crc = (uint32_t)crc->valuedouble; w.n++; }
   }
+  static char now[MAX_LIST][17]; int k = 0; memset(now, 0, sizeof now); cJSON *o = cJSON_GetObjectItem(j, "order");
+  cJSON_ArrayForEach(c, o) if (k < MAX_LIST) copyId(now[k++], c);
+  if (o && memcmp(now, order, sizeof order)) { Hold h; memcpy(order, now, sizeof order); prefs.putBytes("order", order, sizeof order); }
   cJSON_Delete(j);
   return true;
+}
+
+// Asks the website for four digits to show.
+static bool getCode() {
+  char reply[100]; int got = 0;
+  int code = site_.ask(site + "/api/code", auth(), "{}", 200, [&](const uint8_t *d, int len) { if (got + len >= (int)sizeof reply) return false; memcpy(reply + got, d, len); got += len; return true; });
+  if (code != 200) { Serial.printf("[net] no page code, website said %d\n", code); return false; }
+  reply[got] = 0; cJSON *j = cJSON_Parse(reply), *c = cJSON_GetObjectItem(j, "code"), *s = cJSON_GetObjectItem(j, "secs");
+  bool ok = cJSON_IsString(c) && strlen(c->valuestring) == 4 && cJSON_IsNumber(s);
+  if (ok && wantCode) {                               // unless someone closed it meanwhile
+    codeLasts = constrain(s->valueint, 10, 300) * 1000; strcpy(pageCode, c->valuestring);
+    startTimer(codeUntil, codeLasts); wantCode = false; codeSeq = codeSeq + 1;
+  }
+  cJSON_Delete(j); return ok;
 }
 
 // Fetches list[at], or the next piece of it. What has arrived is kept, so it carries on after a dropout.
@@ -265,7 +345,7 @@ static bool syncOnce(bool &changed) {
   int at = 0; while (at < w.n && strcmp(w.list[at].id, w.play)) at++;
   if (at == w.n) return true;
   if (!isHere(w.play)) {
-    if (asked) toast("getting your clip...", 60000);
+    if (asked) toast(any({"nom nom, fresh clip...", "unboxing your clip...", "ooh, incoming..."}), 60000);
     Fetch f = fetch(w, at, true);
     if (f != DONE) return f == NO_ROOM;
   }
@@ -355,12 +435,12 @@ static Join joinPhone() {
 static uint32_t awayUntil = 0;                        // for testing: behave as if every hotspot is gone
 static void network(void *) {
   uint32_t setupAt = 0, askedAt = 0, lookHard = millis() + LOOK_HARD, nextLook = 0, nextAsk = 0, patience = LOOK_ASKED;
-  int refused = 0, misses = 0; bool person = false, added = false;
+  int refused = 0, misses = 0, noCode = 0; bool person = false, added = false;
   for (;;) {
     alive(NETWORK);
     if (setupMode) {
       dns.processNextRequest(); web.handleClient();
-      if (phoneAdded) { endSetup(); person = false; added = asked = true; patience = LOOK_ADDED; note("Phone added", "Now turn on its hotspot", LOOK_ADDED); }
+      if (phoneAdded) { endSetup(); person = false; added = asked = true; patience = LOOK_ADDED; note("ooh, a new phone!", "now turn on its hotspot", LOOK_ADDED); }
       else if (closeSetup || (millis() - setupAt > SETUP_LIMIT && !WiFi.softAPgetStationNum())) { endSetup(); lookHard = millis() + LOOK_HARD; }
       delay(5); continue;
     }
@@ -371,6 +451,7 @@ static void network(void *) {
     if (awayUntil && !past(awayUntil)) { if (WiFi.status() == WL_CONNECTED) WiFi.disconnect(); } else awayUntil = 0;
     if (WiFi.status() != WL_CONNECTED) {
       if (online) { online = false; site_.close(); lookHard = millis() + LOOK_HARD; nextLook = millis(); Serial.println("[net] hotspot gone, clips keep playing"); }
+      if (nudge) { nudge = false; if (past(lookHard)) { lookHard = millis() + LOOK_NUDGED; nextLook = millis(); } }
       if (past(nextLook)) {
         Join j = awayUntil ? NONE_NEAR : joinPhone();
         if (j == JOINED) { online = true; refused = 0; nextAsk = millis(); continue; }
@@ -380,8 +461,8 @@ static void network(void *) {
         if (!hard) WiFi.mode(WIFI_OFF);               // between looks the radio is off: it is the biggest drain on the battery
       }
       if (person && (refused >= 3 || millis() - askedAt > patience)) {
-        noteUntil = 0;
-        if (refused >= 3) note("Wrong password?", "Hold switch 2, then again"); else toast("no hotspot. clips still play", 4000);
+        noteUntil = 0; if (showCode) closeCode();
+        if (refused >= 3) note("that password is a no", "hold switch 2 twice to redo it"); else toast(any({"no hotspot, still cute", "no wifi, still a vibe"}), 4000);
         person = added = asked = false; patience = LOOK_ASKED;
       }
       if (!person) tidy();
@@ -394,12 +475,19 @@ static void network(void *) {
       if (ok) { misses = 0; changeKey(); } else misses++;
       if (person && (ok || misses >= 3)) {
         noteUntil = 0;
-        if (added && ok) { showCode = true; startTimer(codeUntil, SITE_CODE); }      // straight on to the website
-        else toast(!ok ? "website not answering" : changed ? "got it!" : "connected, up to date", 2500);
+        if (added && ok) askCode();                   // straight on to the website
+        else toast(!ok ? "website's napping, try later" : changed ? any({"ooh, shiny!", "new look, who dis?", "slay, got it!"}) : any({"all synced, still cute", "nothing new, still iconic", "up to date, bestie"}), 2500);
         person = added = asked = false; patience = LOOK_ASKED;
       }
       if (misses >= 3) { misses = 0; WiFi.disconnect(); continue; }                  // connected, but nothing gets through: join again
-      nextAsk = millis() + (changed ? 0 : ok ? want.poll * 1000 : 1000);             // after a change it checks in at once, to say so
+      if (changed && showCode) closeCode();
+      nextAsk = millis() + (changed ? 0 : !ok ? 1000 : showCode ? 2000 : want.poll * 1000);   // after a change it checks in at once, to say so
+      continue;
+    }
+    if (wantCode) {
+      if (getCode()) { noCode = 0; nextAsk = millis() + 2000; }   // someone is about to type it
+      else if (++noCode >= 3) { noCode = 0; closeCode(); toast("website's napping, try later", 3000); }
+      else delay(500);
       continue;
     }
     if (!fetchAhead() && !tidy()) delay(30); else delay(5);
@@ -408,33 +496,51 @@ static void network(void *) {
 
 // ---------------------------------------------------------------- switches, USB commands, start-up
 
-static void reconnect() { asked = true; toast(online ? "checking for new clips..." : "looking for your phone...", LOOK_ASKED + 5000); }
+static void reconnect() { asked = true; toast(online ? any({"sniffing for new clips...", "anything new for me?", "checking the vibes..."}) : any({"looking for your hotspot...", "where's my hotspot human?"}), LOOK_ASKED + 5000); }
 
-// Swaps between the favorite and whatever was on before it. Everything it needs is already on the keychain.
+// Switches clips from here. Everything it needs is already on the keychain, and the website hears about it when it can.
+static bool jump(const char *id) {
+  Hold h;
+  if (!playClip(id)) return false;
+  switches = switches + 1; tellSite = true; strcpy(pick, playId); pickRev = libraryRev; prefs.putString("pick", pick);
+  return true;
+}
+// Goes along the clips in the page's order, round and round, leaving out any that have not arrived yet.
+static void step(int by) {
+  static char said[24]; char ids[MAX_LIST][17]; int n = 0, at = 0;
+  { Hold h; for (auto &id : order) if (id[0] && isHere(id)) strcpy(ids[n++], id);
+    if (!n) for (auto &s : shelf) if (s.c.id[0] && s.done == s.c.size && n < MAX_LIST) strcpy(ids[n++], s.c.id); }
+  if (!n) return toast("no clips yet. send me one!", 3000);
+  while (at < n && strcmp(ids[at], playId)) at++;
+  if (n == 1 && !at) return toast("i only know one clip", 2500);
+  int to = at == n ? 0 : ((at + by) % n + n) % n;
+  if (to == at) to = (at + (by < 0 ? n - 1 : 1)) % n;
+  if (jump(ids[to])) { snprintf(said, sizeof said, "%d of %d", to + 1, n); toast(said, 1000); }
+}
+// Swaps between the favorite and whatever was on before it.
 static void swap() {
   const char *to = favId[0] && strcmp(playId, favId) && isHere(favId) ? favId : lastId;
   char id[17]; strcpy(id, to);
-  if (!id[0] || !strcmp(id, playId) || !isHere(id)) return toast(favId[0] ? "nothing to swap to yet" : "star a clip on the page first", 3000);
-  Hold h;
-  if (!playClip(id)) return;
-  switches = switches + 1; tellSite = true; strcpy(pick, id); pickRev = libraryRev; prefs.putString("pick", pick);
-  toast(!strcmp(id, favId) ? "your favorite" : "back to the last one", 1500);
+  if (!id[0] || !strcmp(id, playId) || !isHere(id)) return toast(favId[0] ? "your fave is all i've got" : "star a clip first, bestie", 3000);
+  if (jump(id)) toast(!strcmp(id, favId) ? any({"the favorite child", "your fave, obviously"}) : "back to the other one", 1500);
 }
 // The page's code. Again while it shows: the code for adding a phone.
 static void codes() {
   noteUntil = 0;
   if (setupMode) { if (running(codeUntil)) closeSetup = true; else startTimer(codeUntil, SETUP_CODE); }
-  else if (showCode || !phoneCount || !site.length()) { showCode = false; codeUntil = 0; wantSetup = true; }
-  else { showCode = true; startTimer(codeUntil, SITE_CODE); }
+  else if (showCode || !phoneCount || !site.length()) { closeCode(); wantSetup = true; }
+  else askCode();
 }
-static void presses(int n) {
+// A tap closes a code. Otherwise switch 1 goes back a clip and switch 2 goes on one. Two quick ones on either go to the
+// favorite, and more than that is someone in a hurry: as many clips further.
+static void tapped(int which, int n) {
   noteUntil = 0;
-  Serial.printf("[switch] 2, %d\n", n);
-  if (n >= 3 || !phoneCount || !site.length()) codes();
-  else if (setupMode) closeSetup = true;
-  else if (running(codeUntil)) { codeUntil = 0; showCode = false; }
-  else if (n == 2) swap();
-  else reconnect();
+  Serial.printf("[switch] %d, %d\n", which, n);
+  if (!online) nudge = true;
+  if (setupMode && (running(codeUntil) || !playId[0])) closeSetup = true;
+  else if (running(codeUntil)) closeCode();
+  else if (n == 2 && favId[0]) swap();
+  else step(which == 1 ? -n : n);
 }
 static void restart() { prefs.putBool("again", true); Serial.println("[switch] both, restarting"); delay(100); ESP.restart(); }
 
@@ -445,13 +551,13 @@ static void push(int which, uint32_t ms) {            // pulls the pin down from
 }
 static void letGo() { for (int k = 0; k < 2; k++) if (pushed[k] && past(pushed[k])) { pushed[k] = 0; pinMode(k ? SWITCH_2 : SWITCH_1, INPUT_PULLUP); } }
 
-// Sleep and power off are the same to the battery: only the part of the chip that watches switch 1 stays on. Coming back
+// Sleep is as off as it gets with a switch that can turn it on again: only the part of the chip that watches it stays on. Coming back
 // is a fresh start, and the clip comes from the shelf, so it is there in about a second.
-static void goToSleep(bool off = false, uint32_t wakeAfter = 0) {
-  Serial.println(off ? "[switch] 1 held, power off" : "[switch] 1, going to sleep");
+static void goToSleep(uint32_t wakeAfter = 0) {
+  Serial.println("[switch] 1 held, off");
   if (lcdOk) {
-    lcd.clearClipRect(); message(off ? "Power off" : "Good night", off ? "Press switch 1 to turn on" : "Press switch 1 to wake me", "");
-    delay(700); lcd.fillScreen(TFT_BLACK); lcd.sleep();
+    lcd.clearClipRect(); nightNight();
+    lcd.fillScreen(TFT_BLACK); lcd.sleep();
   }
   for (int i = 0; i < 6000 && !digitalRead(SWITCH_1); i++) { delay(10); letGo(); }   // still down would start it straight away
   delay(50);
@@ -467,10 +573,10 @@ static void goToSleep(bool off = false, uint32_t wakeAfter = 0) {
 
 // A press counts on letting go, a hold as soon as it is long enough. Restarting waits for letting go, because BOOT means
 // something else while it starts.
-//   switch 1: sleep, held for power off     switch 2: check for new clips, twice for the favorite, held for the code
+//   switch 1: previous clip, held for off     switch 2: next clip, held for the code     either, twice: the favorite
 //   both held: restart
 static void readSwitches() {
-  static int now = -1, raw = 0, seen = 0, clicks = 0; static uint32_t since = 0, began = 0, last = 0; static bool held = false;
+  static int now = -1, raw = 0, seen = 0, clicks = 0, who = 0; static uint32_t since = 0, began = 0, last = 0; static bool held = false;
   uint32_t t = millis();
   letGo();
   int r = (digitalRead(SWITCH_1) ? 0 : 1) | (digitalRead(SWITCH_2) && digitalRead(BOOT) ? 0 : 2);
@@ -482,17 +588,20 @@ static void readSwitches() {
     seen |= r; now = r;
     if (!now) {
       if (seen == 3) { if (held) restart(); clicks = 0; }
-      else if (seen == 1) goToSleep(false, testWake);
-      else if (!held) { clicks++; last = t; }
+      else if (!held) {
+        if (clicks && who != seen) { int n = clicks; clicks = 0; tapped(who, n); }
+        who = seen; clicks++; last = t;
+        if (!favId[0] || running(codeUntil)) { clicks = 0; tapped(who, 1); }   // no second tap to wait for
+      }
     }
   }
   if (now > 0 && now == seen && !held && t - began > HOLD) {
     held = true; clicks = 0;
-    if (now == 1) goToSleep(true, testWake);
+    if (now == 1) goToSleep(testWake);
     else if (now == 2) { Serial.println("[switch] 2, held"); codes(); }
-    else toast("let go to restart", 60000);
+    else toast("let go, i'll reboot", 60000);
   }
-  if (!now && clicks && t - last > CLICK_GAP) { int n = clicks; clicks = 0; presses(n); }
+  if (!now && clicks && t - last > CLICK_GAP) { int n = clicks; clicks = 0; tapped(who, n); }
 }
 static void info() {
   Serial.printf("[info] id=%s site=%s phones=%d screen=%s %dx%d %s\n", deviceId.c_str(), site.length() ? site.c_str() : "(not set)",
@@ -521,14 +630,11 @@ static void command(String s) {
   s.trim();
   if (s == "info") info();
   else if (s == "pins") pins();
-  else if (s == "press") presses(1);
-  else if (s == "press 2") presses(2);
-  else if (s == "press 3") presses(3);
+  else if (s.startsWith("tap ")) tapped(s.substring(4).toInt() == 1 ? 1 : 2, max(1, (int)s.substring(6).toInt()));
   else if (s == "code") codes();
   else if (s == "hold") restart();
   else if (s == "sleep") goToSleep();
-  else if (s.startsWith("sleep ")) goToSleep(false, s.substring(6).toInt() * 1000);
-  else if (s == "off") goToSleep(true);
+  else if (s.startsWith("sleep ")) goToSleep(s.substring(6).toInt() * 1000);
   else if (s.startsWith("push ")) push(s.substring(5).toInt(), s.substring(7).toInt());
   else if (s.startsWith("away ")) { awayUntil = (millis() + s.substring(5).toInt() * 1000) | 1; Serial.println("[usb] pretending there is no hotspot"); }
   else if (s == "forget phones") { prefs.remove("phones"); ESP.restart(); }
@@ -541,7 +647,7 @@ static void command(String s) {
     if (n != 16 || (strcmp(c.driver, "none") && !Screen::known(c.driver))) { Serial.println("[screen] not understood"); return; }
     c.w = v[0]; c.h = v[1]; c.round = v[2]; c.sck = v[3]; c.mosi = v[4]; c.dc = v[5]; c.cs = v[6]; c.rst = v[7]; c.bl = v[8]; c.invert = v[9]; c.bgr = v[10]; c.rotation = v[11]; c.offx = v[12]; c.offy = v[13]; c.mhz = v[14];
     prefs.putBytes("screen", &c, sizeof c); Serial.println("[screen] saved, restarting"); delay(200); ESP.restart();
-  } else if (s.length()) Serial.println("[usb] commands: info, pins, press, press 2, code, hold, sleep <seconds>, off, push <1, 2 or 3 for both> <ms>, away <seconds>, forget phones, reset everything, site <address>, screen <...>");
+  } else if (s.length()) Serial.println("[usb] commands: info, pins, tap <1 or 2> <times>, code, hold, sleep <seconds>, push <1, 2 or 3 for both> <ms>, away <seconds>, forget phones, reset everything, site <address>, screen <...>");
 }
 
 #ifdef SELFTEST
@@ -557,11 +663,11 @@ static String secret(int bytes) {
 // Back to how it was when new, apart from how the screen is wired. Runs before anything else has started. If the power
 // goes halfway it starts over, because "wipe" is the last thing to go.
 static void wipe() {
-  message("Starting fresh...", "Keep the power on", "");
+  message("forgetting everything...", "don't pull the plug", "");
   const esp_partition_t *clips = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, nullptr);
   bool ok = clips && esp_partition_erase_range(clips, 0, clips->size) == ESP_OK;
   for (int i = 0; i < MAX_SAVED; i++) { char k[4]; snprintf(k, sizeof k, "c%d", i); if (prefs.isKey(k)) prefs.remove(k); }
-  for (const char *k : {"phones", "play", "last", "fav", "pick", "rev", "again"}) if (prefs.isKey(k)) prefs.remove(k);
+  for (const char *k : {"phones", "play", "last", "fav", "pick", "rev", "again", "order"}) if (prefs.isKey(k)) prefs.remove(k);
   prefs.putString("ap", secret(5)); prefs.putString("next", secret(16));
   if (ok) prefs.remove("wipe");
   Serial.printf("[start] wiped, %s\n", ok ? "ok" : "but the clips could not be erased");
@@ -588,8 +694,10 @@ void setup() {
 #endif
   openShelf(); loadPhones();
   libraryRev = pickRev = prefs.getInt("rev", -1); strlcpy(pick, prefs.getString("pick", "").c_str(), sizeof pick);
+  if (prefs.getBytesLength("order") == sizeof order) prefs.getBytes("order", order, sizeof order);
   if (!phoneCount) wantSetup = true;
   if (prefs.getBool("again", false)) { prefs.remove("again"); if (phoneCount) reconnect(); }
+  else if (esp_reset_reason() == ESP_RST_DEEPSLEEP) toast(any({"i'm up, i'm up", "good morning, sunshine", "back from the void"}), 3000);
   delay(300); Serial.println("\n[start] keychain screen"); info();
 #ifdef SELFTEST
   xTaskCreatePinnedToCore(selftest, "selftest", 16384, nullptr, 1, nullptr, 0); return;

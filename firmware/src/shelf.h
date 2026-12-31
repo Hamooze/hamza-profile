@@ -64,19 +64,32 @@ static bool looksRight(const uint8_t *m, const Clip &c) {
   return at == c.size && crc32_le(0, m, c.size) == c.crc;
 }
 
+// The clip on screen and the one coming next each have a room of their own, both as big as a clip can get. Asking for just
+// enough each time could leave gaps after a few long clips that the next one does not fit in.
+static uint8_t *room[2] = {}; static bool taken[2] = {};
+static void leaveRoom(uint8_t *m) { for (int i = 0; i < 2; i++) if (room[i] == m) __atomic_store_n(&taken[i], false, __ATOMIC_RELEASE); }
+static uint8_t *takeRoom() {
+  for (int tries = 0; tries < 100; tries++) {
+    for (int i = 0; i < 2; i++) { bool no = false; if (room[i] && __atomic_compare_exchange_n(&taken[i], &no, true, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return room[i]; }
+    if (Playing *missed = __atomic_exchange_n(&nextUp, (Playing *)nullptr, __ATOMIC_ACQ_REL)) { uint8_t *m = missed->mem; delete missed; return m; }   // nobody saw that one yet
+    delay(5);                                                      // the player is just about to leave one
+  }
+  return nullptr;
+}
+
 // Puts a saved clip on screen. Works from either core and needs no network.
 static bool playClip(const char *id) {
   Hold h;
   int i = findSaved(id);
   if (i < 0 || shelf[i].done != shelf[i].c.size) return false;
   Clip &c = shelf[i].c;
-  uint8_t *m = (uint8_t *)ps_malloc(c.size);
+  uint8_t *m = takeRoom();
   if (!m) return false;
   bool ok = true;
   for (uint32_t at = 0; ok && at < c.size; at += BLOCK) ok = esp_partition_read(flash, shelf[i].block[at / BLOCK] * BLOCK, m + at, min(BLOCK, c.size - at)) == ESP_OK;
-  if (!ok || !looksRight(m, c)) { Serial.printf("[shelf] %s is damaged, removed\n", c.id); free(m); forget(i); return false; }
+  if (!ok || !looksRight(m, c)) { Serial.printf("[shelf] %s is damaged, removed\n", c.id); leaveRoom(m); forget(i); return false; }
   Playing *p = new Playing; strcpy(p->id, c.id); p->mem = m; p->size = c.size;
-  if (Playing *missed = __atomic_exchange_n(&nextUp, p, __ATOMIC_ACQ_REL)) { free(missed->mem); delete missed; }
+  if (Playing *missed = __atomic_exchange_n(&nextUp, p, __ATOMIC_ACQ_REL)) { leaveRoom(missed->mem); delete missed; }
   if (strcmp(playId, id)) { if (playId[0]) strcpy(lastId, playId); strcpy(playId, c.id); prefs.putString("play", playId); prefs.putString("last", lastId); }
   return true;
 }
@@ -166,6 +179,7 @@ static void openShelf() {
 #ifndef SELFTEST
   upgrade();
 #endif
+  for (auto &r : room) if (!(r = (uint8_t *)ps_malloc(MAX_BLOCKS * BLOCK))) Serial.println("[shelf] not enough memory for clips");
   strlcpy(favId, prefs.getString("fav", "").c_str(), sizeof favId);
   strlcpy(lastId, prefs.getString("last", "").c_str(), sizeof lastId);
   String id = prefs.getString("play", "");

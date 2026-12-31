@@ -36,6 +36,23 @@ function checker(c, a, b, size, dx = 0, dy = 0) {
   for (let y = -2; y * size < S; y++) for (let x = -2; x * size < S; x++) if ((x + y) & 1) c.fillRect(x * size + dx, y * size + dy, size, size);
 }
 
+// Flower parts: a filled shape with a dark edge, a line with a dark edge, and the flowers used more than once.
+function shape(c, color, ink, edge, path) { c.beginPath(); path(); c.fillStyle = color; c.fill(); if (edge) { c.strokeStyle = ink; c.lineWidth = edge; c.lineJoin = 'round'; c.stroke(); } }
+function outlined(c, color, ink, w, path) { c.lineCap = c.lineJoin = 'round'; for (const [q, k] of [[ink, w + 8], [color, w]]) { c.beginPath(); path(); c.strokeStyle = q; c.lineWidth = k; c.stroke(); } }
+function tulip(c, x, y, k, lean, color, light, ink) {   // it stands at x and leans from the ground up
+  const top = x + lean * 150;
+  outlined(c, '#2f9e44', ink, 9 * k, () => { c.moveTo(x, 262); c.quadraticCurveTo(x, (y + 262) / 2, top, y + 24 * k); });
+  for (const s of [-1, 1]) shape(c, '#37b24d', ink, 4, () => { c.moveTo(x, 256); c.quadraticCurveTo(x + s * 46 * k, 230, x + s * 40 * k + lean * 60, 256 - 92 * k); c.quadraticCurveTo(x + s * 6 * k, 212, x, 256); });
+  c.save(); c.translate(top, y); c.rotate(lean * 1.4); c.scale(k, k);
+  shape(c, color, ink, 5, () => { c.moveTo(-34, -34); c.quadraticCurveTo(-42, 10, -20, 29); c.quadraticCurveTo(0, 41, 20, 29); c.quadraticCurveTo(42, 10, 34, -34); c.lineTo(15, -14); c.lineTo(0, -44); c.lineTo(-15, -14); c.closePath(); });
+  shape(c, light, ink, 4, () => { c.moveTo(0, -44); c.quadraticCurveTo(25, -8, 0, 33); c.quadraticCurveTo(-25, -8, 0, -44); }); c.restore();
+}
+function blossom(c, x, y, r, turn, ink) {
+  c.save(); c.translate(x, y); c.rotate(turn);
+  for (let i = 0; i < 5; i++) { c.rotate(TAU / 5); shape(c, i % 2 ? '#ffc4e1' : '#ffd6ea', ink, 3, () => { c.moveTo(0, 0); c.quadraticCurveTo(-r * 0.75, -r * 0.6, -r * 0.24, -r); c.lineTo(0, -r * 0.8); c.lineTo(r * 0.24, -r); c.quadraticCurveTo(r * 0.75, -r * 0.6, 0, 0); }); }
+  for (let i = 0; i < 5; i++) { c.rotate(TAU / 5); c.fillStyle = '#ff4f9a'; c.fillRect(-1.5, -r * 0.5, 3, r * 0.4); } shape(c, '#ffe066', ink, 2.5, () => c.arc(0, 0, r * 0.17, 0, TAU)); c.restore();
+}
+
 const HEART = ['..aa...aa..', '.aaaa.aaaa.', 'awwaaaaaaaa', 'awaaaaaaaaa', 'aaaaaaaaaaa', '.aaaaaaaaa.', '..aaaaaaa..', '...aaaaa...', '....aaa....', '.....a.....'];
 const CAT = ['a..........a', 'aa........aa', 'apa......apa', 'aaaaaaaaaaaa', 'aaaaaaaaaaaa', 'aaeaaaaaaeaa', 'aaeaaaaaaeaa', 'aaaaaaaaaaaa', 'aoaaannaaaoa', 'aaaanaanaaaa', '.aaaaaaaaaa.', '..aaaaaaaa..'];
 const GHOST = ['....aaaa....', '..aaaaaaaa..', '.aaaaaaaaaa.', '.aaeeaaeeaa.', 'aaaeeaaeeaaa', 'aaaeeaaeeaaa', 'aaaaaaaaaaaa', 'aaoaammaaoaa', 'aaaaammaaaaa', 'aaaaaaaaaaaa', 'aaaaaaaaaaaa'];
@@ -43,8 +60,12 @@ const FEET = [['aa.aaa.aaa.a', 'a...a...a...'], ['aaa.aaa.aaaa', '.a...a...a..']
 const DUCK = ['....yyy.....', '...yyyyy....', '...yeyyyoo..', '...yyyyyoo..', '....yyy.....', 'y..yyyyyyy..', 'yyyyyywwyyy.', 'yyyyywwwyyy.', '.yyyyyyyyy..', '..yyyyyyy...'];
 const BUG = ['.a......a.', '..a.aa.a..', '...eaae...', 'a.bbaabb.a', '.abwaabba.', '..bbaabb..', 'aabbaawbaa', '..bbaabb..', '.a.baab.a.', 'a...bb...a'];
 
-export const GROUPS = ['all', 'cute', 'code', 'trippy', 'signs'];
+export const GROUPS = ['all', 'cute', 'flowers', 'code', 'trippy', 'signs'];
 export const READY = [
+  { id: 'guy', name: 'Pink guy', group: 'cute', secs: 4.4, pal: 0, draw(c, t, p) {   // the one who lives on the keychain while it has no clips
+    fill(c, p.bg); const line = rgb(p.bg).reduce((a, v) => a + v) < 230 ? p.a : p.ink, look = [0, 0, 1, 1, 0, -1, -1, 0][floor(t * 8) % 8] * 10, blink = t > 0.5 && t < 0.535;
+    for (const x of [80, 160]) { if (blink) { c.fillStyle = line; c.fillRect(x - 27, 93, 54, 6); continue; } shape(c, '#ffffff', '', 0, () => c.arc(x, 96, 27, 0, TAU)); shape(c, p.ink, '', 0, () => c.arc(x + look, 96, 13, 0, TAU)); }
+    c.strokeStyle = line; c.lineWidth = 6; c.lineCap = 'butt'; c.beginPath(); c.arc(120, 132, 24, 0.35, Math.PI - 0.35); c.stroke(); } },
   { id: 'heart', name: 'Heartbeat', group: 'cute', secs: 1.2, pal: 0, draw(c, t, p) {
     fill(c, p.bg); for (let i = 0; i < 16; i++) sprite(c, HEART, { a: p.a, w: p.a }, (i % 4) * 60 + ((floor(i / 4) % 2) * 30) - 20, ((floor(i / 4) * 60 + t * 60 + 60) % 300) - 40, 2);
     const beat = t < 0.15 ? sin(t / 0.15 * Math.PI) : t > 0.25 && t < 0.45 ? sin((t - 0.25) / 0.2 * Math.PI) * 0.6 : 0, px = 14 + beat * 3;
@@ -57,10 +78,6 @@ export const READY = [
   { id: 'ghost', name: 'Ghost', group: 'cute', secs: 1.6, pal: 1, draw(c, t, p) {
     fill(c, p.bg); for (let i = 0; i < 26; i++) { c.fillStyle = [p.a, p.b, p.c][i % 3]; const on = (i + floor(t * 4)) % 4; if (on) c.fillRect(floor(rand(i) * 58) * 4, floor(rand(i + 50) * 58) * 4, on === 1 ? 8 : 4, on === 1 ? 8 : 4); }
     const y = 30 + wave(t) * 10, m = { a: '#ffffff', e: p.ink, o: '#ff8ad1', m: p.ink }; sprite(c, [...GHOST, ...FEET[floor(t * 6) % 2]], m, 36, y, 14); } },
-  { id: 'daisy', name: 'Daisy', group: 'cute', secs: 3, pal: 3, draw(c, t, p) {
-    fill(c, p.bg); for (let r = 200; r > 0; r -= 40) { c.fillStyle = (r / 40) % 2 ? p.c : p.bg; c.beginPath(); c.arc(120, 120, r + ((t * 80) % 80) - 40, 0, TAU); if (r + ((t * 80) % 80) > 40) c.fill(); }
-    c.save(); c.translate(120, 120); c.rotate(t * TAU / 8); for (let i = 0; i < 8; i++) { c.rotate(TAU / 8); c.fillStyle = '#fff'; c.strokeStyle = p.ink; c.lineWidth = 5; c.beginPath(); c.ellipse(0, -62, 27, 40, 0, 0, TAU); c.fill(); c.stroke(); } c.restore();
-    c.fillStyle = p.b; c.strokeStyle = p.ink; c.lineWidth = 5; c.beginPath(); c.arc(120, 120, 42, 0, TAU); c.fill(); c.stroke(); c.fillStyle = p.ink; c.beginPath(); c.ellipse(106, 110, 5, 9, 0, 0, TAU); c.ellipse(134, 110, 5, 9, 0, 0, TAU); c.fill(); c.beginPath(); c.arc(120, 120, 21, 0.4, Math.PI - 0.4); c.stroke(); } },
   { id: 'smiley', name: 'Acid smile', group: 'cute', secs: 2.4, pal: 0, draw(c, t, p) {
     fill(c, p.bg); c.fillStyle = p.b; for (let i = 0; i < 12; i++) { const a = (i + t * 2) * TAU / 12; c.beginPath(); c.moveTo(120, 120); c.arc(120, 120, 180, a, a + TAU / 24); c.fill(); }
     c.save(); c.translate(120, 120); c.rotate(wave(t) * 0.22); c.fillStyle = p.ink; c.beginPath(); c.arc(6, 7, 84, 0, TAU); c.fill(); c.fillStyle = '#ffe600'; c.strokeStyle = p.ink; c.lineWidth = 7; c.beginPath(); c.arc(0, 0, 82, 0, TAU); c.fill(); c.stroke();
@@ -73,6 +90,38 @@ export const READY = [
   { id: 'duck', name: 'Duck', group: 'cute', secs: 2, pal: 2, draw(c, t, p) {
     fill(c, p.bg); const y = 44 + floor(wave(t, 2) * 2) * 4; sprite(c, DUCK, { y: '#ffd800', e: '#111', o: '#ff7a1a', w: '#ffb800' }, 38 + floor(wave(t) * 3) * 4, y, 14);
     for (let r = 0; r < 3; r++) { c.fillStyle = [p.a, p.c, p.ink][r]; for (let x = 0; x < 62; x++) { const top = 172 + r * 22 + floor(sin(TAU * (x / 30 + t * (r % 2 ? 1 : -1) + r * 0.3)) * 2) * 4; c.fillRect(x * 4, top, 4, S - top); } } } },
+
+  { id: 'tulips', name: 'Tulips', group: 'flowers', secs: 3, pal: 2, draw(c, t, p) {
+    fill(c, p.bg); c.fillStyle = p.b; for (const [x, y, r] of [[40, 44, 18], [62, 38, 23], [88, 46, 16], [176, 66, 15], [196, 60, 20], [218, 68, 13]]) { const u = ((x + t * 300) % 300) - 30; c.beginPath(); c.arc(u, y, r, 0, TAU); c.fill(); }
+    for (const [x, y, k, q, l] of [[28, 128, 0.72, '#b061ff', '#d3a4ff'], [212, 122, 0.72, '#ff7a1a', '#ffb26b'], [76, 104, 0.86, '#ffd23f', '#fff0a3'], [170, 100, 0.86, '#ff5fa8', '#ffb3d6'], [122, 88, 1.12, '#ff2d55', '#ff8aa0']]) tulip(c, x, y, k, wave(t, 1, x / 420) * 0.17, q, l, p.ink); } },
+  { id: 'daisy', name: 'Daisy', group: 'flowers', secs: 3, pal: 3, draw(c, t, p) {
+    fill(c, p.bg); for (let r = 200; r > 0; r -= 40) { c.fillStyle = (r / 40) % 2 ? p.c : p.bg; c.beginPath(); c.arc(120, 120, r + ((t * 80) % 80) - 40, 0, TAU); if (r + ((t * 80) % 80) > 40) c.fill(); }
+    c.save(); c.translate(120, 120); c.rotate(t * TAU / 8); for (let i = 0; i < 8; i++) { c.rotate(TAU / 8); c.fillStyle = '#fff'; c.strokeStyle = p.ink; c.lineWidth = 5; c.beginPath(); c.ellipse(0, -62, 27, 40, 0, 0, TAU); c.fill(); c.stroke(); } c.restore();
+    c.fillStyle = p.b; c.strokeStyle = p.ink; c.lineWidth = 5; c.beginPath(); c.arc(120, 120, 42, 0, TAU); c.fill(); c.stroke(); c.fillStyle = p.ink; c.beginPath(); c.ellipse(106, 110, 5, 9, 0, 0, TAU); c.ellipse(134, 110, 5, 9, 0, 0, TAU); c.fill(); c.beginPath(); c.arc(120, 120, 21, 0.4, Math.PI - 0.4); c.stroke(); } },
+  { id: 'rose', name: 'Rose', group: 'flowers', secs: 3, pal: 0, draw(c, t, p) {
+    fill(c, p.bg); c.fillStyle = p.a; for (let i = 0; i < 9; i++) { const u = (rand(i) + t) % 1; c.save(); c.translate(rand(i + 30) * S + wave(t, 1, rand(i)) * 14, u * 290 - 25); c.rotate(TAU * (t + rand(i + 60))); c.beginPath(); c.ellipse(0, 0, 10, 6, 0, 0, TAU); c.fill(); c.restore(); }
+    c.save(); c.translate(120, 250); c.rotate(wave(t) * 0.06); c.translate(0, -150);
+    outlined(c, '#2f9e44', p.ink, 11, () => { c.moveTo(0, 50); c.quadraticCurveTo(-10, 110, 4, 170); }); for (const s of [-1, 1]) shape(c, '#37b24d', p.ink, 5, () => { c.moveTo(0, 116 + s * 8); c.quadraticCurveTo(s * 26, 72, s * 74, 84); c.quadraticCurveTo(s * 56, 126, 0, 116 + s * 8); });
+    const puff = 1 + wave(t, 2) * 0.025; c.scale(puff, puff);
+    [['#a30327', 50, 40, 7], ['#cf0f37', 36, 36, 6], ['#f0294f', 22, 31, 5], ['#ff5674', 10, 25, 4]].forEach(([q, out, r, n], k) => { for (let i = 0; i < n; i++) { const a = (i / n) * TAU + k * 0.5 + wave(t, 1, k * 0.1) * 0.05; shape(c, q, p.ink, 4, () => c.arc(cos(a) * out, sin(a) * out, r, 0, TAU)); } });
+    c.strokeStyle = p.ink; c.lineWidth = 4; c.beginPath(); for (let i = 0; i < 46; i++) { const a = i / 46 * TAU * 2.1, r = 2 + i * 0.42; c.lineTo(cos(a) * r, sin(a) * r); } c.stroke(); c.restore(); } },
+  { id: 'sunflower', name: 'Sunflower', group: 'flowers', secs: 4, pal: 2, draw(c, t, p) {
+    fill(c, p.bg); c.fillStyle = p.b; for (let i = 0; i < 12; i++) { const a = (i + t * 2) * TAU / 12; c.beginPath(); c.moveTo(120, 108); c.arc(120, 108, 210, a, a + TAU / 24); c.fill(); }
+    outlined(c, '#2f9e44', p.ink, 14, () => { c.moveTo(120, 150); c.lineTo(120, 260); }); for (const s of [-1, 1]) shape(c, '#37b24d', p.ink, 5, () => { c.moveTo(120, 232); c.quadraticCurveTo(120 + s * 26, 186, 120 + s * 84, 200); c.quadraticCurveTo(120 + s * 60, 240, 120, 232); });
+    c.save(); c.translate(120, 108); c.rotate(wave(t) * 0.09); for (const [n, r, w, l, q, o] of [[14, 62, 15, 34, '#f08c00', 0.5], [14, 56, 14, 32, '#ffd43b', 0]]) for (let i = 0; i < n; i++) { c.save(); c.rotate((i + o) / n * TAU); shape(c, q, p.ink, 4, () => c.ellipse(0, -r, w, l, 0, 0, TAU)); c.restore(); }
+    shape(c, '#5c2e0e', p.ink, 5, () => c.arc(0, 0, 44, 0, TAU)); for (let i = 1; i < 80; i++) { const a = i * 2.39996, r = 4.5 * Math.sqrt(i); c.fillStyle = i % 3 ? '#8f5423' : '#c98a3c'; c.fillRect(cos(a) * r - 2, sin(a) * r - 2, 4, 4); } c.restore();
+    const a = t * TAU, x = 120 + cos(a) * 92, y = 96 + sin(a * 2) * 50, d = -sin(a) < 0 ? -1 : 1; c.save(); c.translate(x, y); c.scale(d, 1); c.fillStyle = '#ffffffcc'; for (const s of [-1, 1]) { c.beginPath(); c.ellipse(-2 + s * 5, -13, 6, 11 * (0.6 + 0.4 * abs(wave(t, 24))), s * 0.4, 0, TAU); c.fill(); }
+    shape(c, '#ffd400', p.ink, 3, () => c.ellipse(0, 0, 15, 10, 0, 0, TAU)); c.fillStyle = p.ink; c.fillRect(-6, -9, 4, 18); c.fillRect(2, -9, 4, 18); c.beginPath(); c.arc(14, -1, 5, 0, TAU); c.fill(); c.restore(); } },
+  { id: 'sakura', name: 'Cherry blossom', group: 'flowers', secs: 4, pal: 3, draw(c, t, p) {
+    fill(c, p.bg); shape(c, '#fff3d6', '', 0, () => c.arc(176, 62, 40, 0, TAU));
+    const sway = wave(t) * 4; outlined(c, '#6b3f2a', p.ink, 13, () => { c.moveTo(-10, 40); c.quadraticCurveTo(70, 50, 128, 104 + sway); }); outlined(c, '#6b3f2a', p.ink, 8, () => { c.moveTo(58, 56); c.quadraticCurveTo(110, 36, 150, 40 + sway); }); outlined(c, '#6b3f2a', p.ink, 7, () => { c.moveTo(34, 48); c.quadraticCurveTo(44, 96, 34, 132 + sway); });
+    [[128, 106, 31], [152, 40, 25], [34, 134, 27], [76, 62, 29], [24, 40, 22]].forEach(([x, y, r], i) => blossom(c, x, y + (i ? sway * 0.8 : sway), r, i + wave(t, 1, i * 0.2) * 0.12, p.ink));
+    for (let i = 0; i < 16; i++) { const u = (rand(i) + t * (1 + i % 2)) % 1; c.save(); c.translate(rand(i + 40) * 260 - 10 + u * 40 + sin(TAU * (u * 2 + rand(i))) * 12, u * 270 - 15); c.rotate(TAU * (t * (i % 2 ? 1 : -1) + rand(i + 9))); c.fillStyle = i % 3 ? '#ffb8da' : '#ff86c0'; c.beginPath(); c.ellipse(0, 0, 9, 5, 0, 0, TAU); c.fill(); c.restore(); } } },
+  { id: 'lavender', name: 'Lavender', group: 'flowers', secs: 3, pal: 1, draw(c, t, p) {
+    fill(c, p.bg); for (let i = 0; i < 22; i++) { c.globalAlpha = 0.35 + 0.65 * abs(wave(t, 1 + (i % 2), rand(i))); c.fillStyle = [p.a, p.b, p.c][i % 3]; c.fillRect(floor(rand(i + 3) * 58) * 4, floor(rand(i + 70) * 30) * 4, 4, 4); } c.globalAlpha = 1;
+    [[14, 96], [226, 100], [62, 66], [178, 62], [38, 118], [204, 124], [98, 92], [146, 96], [120, 44]].forEach(([x, y], i) => { const lean = wave(t, 1, x / 300) * 13, at = (v) => [x + lean * (1 - v) ** 1.6, y + (250 - y) * v];
+      outlined(c, '#3f9b5a', p.ink, 5, () => { c.moveTo(...at(0)); for (let v = 0.1; v <= 1.01; v += 0.1) c.lineTo(...at(v)); });
+      for (let k = 9; k >= 0; k--) { const [u, w] = at(k * 0.052), r = 5.5 + min(k, 4) * 0.9; for (const s of [-1, 1]) shape(c, (k + i) % 2 ? '#8b5cf6' : '#b794ff', p.ink, 2.5, () => c.ellipse(u + s * r * 0.75, w, r, r * 0.8, s * 0.5, 0, TAU)); } }); } },
 
   { id: 'rain', name: 'Code rain', group: 'code', secs: 2.4, pal: 4, draw(c, t, p) {
     fill(c, p.bg); const set = [...'01{}<>/;=+*#$&アカサタナ']; for (let x = 0; x < 15; x++) { const turns = 1 + floor(rand(x) * 2), head = ((t * turns + rand(x + 9)) % 1) * 26; for (let k = 0; k < 11; k++) { const y = floor(head) - k; if (y < 0 || y > 14) continue; c.globalAlpha = k ? 1 - k / 11 : 1; words(c, set[floor(rand(x * 31 + y * 7) * set.length)], x * 16 + 8, y * 16 + 9, 16, k ? p.a : p.b); } } c.globalAlpha = 1; } },

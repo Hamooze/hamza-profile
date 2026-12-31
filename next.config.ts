@@ -24,7 +24,7 @@ const securityHeaders = [
 ];
 
 // The keychain page previews photos and videos straight from the phone, which
-// needs blob: URLs, and scans a code with the camera. Only that page gets them.
+// needs blob: URLs. Only that page gets them.
 const keychainSecurityPolicy = contentSecurityPolicy
   .replace("img-src 'self' data:", "img-src 'self' data: blob:")
   .concat("; media-src 'self' blob:");
@@ -32,7 +32,10 @@ const keychainSecurityPolicy = contentSecurityPolicy
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   async rewrites() {
-    return [{ source: "/esp32", destination: "/esp32/index.html" }];
+    return [
+      { source: "/esp32", destination: "/esp32/index.html" },
+      { source: "/esp32/controls", destination: "/esp32/controls.html" }
+    ];
   },
   async headers() {
     return [
@@ -43,8 +46,7 @@ const nextConfig: NextConfig = {
       {
         source: "/esp32/:path*",
         headers: [
-          { key: "Content-Security-Policy", value: keychainSecurityPolicy },
-          { key: "Permissions-Policy", value: "camera=(self), microphone=(), geolocation=()" }
+          { key: "Content-Security-Policy", value: keychainSecurityPolicy }
         ]
       }
     ];

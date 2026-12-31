@@ -1,5 +1,5 @@
 // The whole server: one function from Request to Response, so it runs on Vercel or plain Node.
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readClip, crc32, MAX_CLIP } from './clip.js';
 import { memoryCache } from './store.js';
 
@@ -7,12 +7,17 @@ const MAX_LIBRARY = 24;
 const SEEN_CACHED = 60 * 1000;            // how exact "last online" is
 const SEEN_STORED = 6 * 60 * 60 * 1000;   // storage plans allow few writes, so it is only saved for good now and then
 const PAGE_OPEN = 60 * 1000;
+const CODE_SHOWN = 60;                    // seconds the keychain shows its four digits
+const CODE_LASTS = 75 * 1000;             // a little longer, for whoever types the last one just in time
+const GUESSES = 5;                        // four digits are easy to try out, so a code dies after this many wrong ones
+const MAX_PHONES = 12;
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 const fail = (status, error) => json({ error }, status);
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const same = (a, b) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const GONE = 'That clip is gone.';
+const NO_CODE = 'That code has run out. Hold switch 2 on your keychain for a new one.';
 const EMPTY = { clips: [], current: null, favorite: null, rev: 0, v: 0 };   // a library with nothing in it yet
 
 // allow(id) decides which keychains may use this website at all, so strangers cannot fill up its storage.
@@ -22,6 +27,8 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
   // library.json. A check-in that lands in the middle of an upload can then never undo it.
   const deviceKey = (id) => `devices/${id}/device.json`;
   const libraryKey = (id) => `devices/${id}/library.json`;
+  const phonesKey = (id) => `devices/${id}/phones.json`;
+  const CODES = 'codes.json';
   const pageKey = (id) => `devices/${id}/page-open`;
   const clipKey = (id, clip) => `devices/${id}/clips/${clip}.kcl`;
 
@@ -72,13 +79,28 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
     current: current(d), favorite: d.lib.favorite, clips: d.lib.clips, v: d.lib.v ?? 0,
   });
 
-  // Every request carries the keychain's id and its secret key (from the QR code on its screen).
-  async function auth(req, { create = false } = {}) {
+  // Someone has the page open, so the keychain looks more often. hi changes when a new phone connects.
+  const opened = (v) => v?.at ?? v ?? 0;
+  const here = (id, open) => cache.set(pageKey(id), { at: now(), hi: open?.hi }, 120);
+
+  // A phone that typed the four digits has a key of its own. Before one is turned away the stored list is asked too,
+  // because the shared cache may not have heard of a new phone yet.
+  async function isPhone(id, hash) {
+    const on = (v) => !!v?.phones?.some((p) => same(p.key, hash));
+    return on(await read(phonesKey(id))) || on((await stored(phonesKey(id)))?.value);
+  }
+
+  // Every request carries the keychain's id and a secret key: the keychain's own, or that of a phone connected to it.
+  // own: only for the keychain itself.
+  async function auth(req, { create = false, own = false } = {}) {
     const [, id, key] = /^Bearer ([a-f0-9]{12})\.([a-f0-9]{32})$/.exec(req.headers.get('authorization') ?? '') ?? [];
-    if (!id) return { error: fail(401, 'Scan the code on your keychain to connect it.') };
+    if (!id) return { error: fail(401, 'Type the code from your keychain to connect it.') };
     if (!allow(id)) return { error: fail(403, 'This keychain is not set up on this website.') };
     const [dev, lib] = await Promise.all([read(deviceKey(id)), read(libraryKey(id))]);
-    if (dev && !same(dev.key, sha(key))) return { error: fail(403, 'That code does not match this keychain.') };
+    if (dev && !same(dev.key, sha(key))) {
+      if (!(await isPhone(id, sha(key)))) return { error: fail(403, 'This phone is not connected to that keychain any more. Hold switch 2 on it for a new code.') };
+      if (own) return { error: fail(403, 'Only the keychain itself can do that.') };
+    }
     if (!dev && !create) return { error: fail(404, 'This keychain has not been online yet. Turn on your hotspot, then try again.') };
     return {
       id,
@@ -97,6 +119,19 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
     turns.set(who, job); job.then(done, done);
     return job;
   }
+  // For the small files that any server may change. edit() gets what is stored, and is asked again if another server was
+  // quicker. Its answer only counts once the change is stored, so nobody gets more guesses by asking everywhere at once.
+  const revise = (key, empty, edit) => inTurn(key, async () => {
+    for (let tries = 1; tries <= 12; tries++) {
+      const file = await stored(key), v = { ...structuredClone(empty), ...file?.value }, was = JSON.stringify(v), answer = edit(v);
+      if (JSON.stringify(v) === was) { await cache.set(key, v); return answer; }
+      v.v = (v.v ?? 0) + 1;
+      if (await store.put(key, pack(v), file?.tag ?? null)) { await announce(key, v); return answer; }
+      await new Promise((r) => setTimeout(r, Math.random() * 50 * tries));
+    }
+    throw new Error('Too many changes at once.');
+  });
+
   // Turns only work inside one server, and at busy times there are several. So a change always starts from the stored
   // library, and is only stored if that is still the same one. If another server was quicker, it starts again from what
   // that one left. The keychain hears before it is stored, because storage takes a second or more.
@@ -124,7 +159,7 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
   // The website's side of a change. edit() may run more than once, so it only touches the library it is given.
   // meanwhile(job) is for a file that is stored alongside, after(run) for what has to wait until the change is safe.
   const change = (edit) => async (req, url) => {
-    const who = req.headers.get('authorization') ?? '', files = new Set(); let then = [];
+    const who = /^Bearer ([a-f0-9]{12})\./.exec(req.headers.get('authorization') ?? '')?.[1] ?? '', files = new Set(); let then = [];
     const r = await inTurn(who, async () => {
       const a = await auth(req);
       if (a.error) return { no: a.error };
@@ -132,7 +167,7 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       const meanwhile = (job) => { job.catch(() => {}); files.add(job); }, after = (run) => then.push(run);
       const [made] = await Promise.all([
         commit(id, (lib) => { then = []; return edit({ id, d: { dev, lib }, lib, url, clip, meanwhile, after }); }),
-        cache.set(pageKey(id), now(), 120),
+        cache.get(pageKey(id)).then((open) => here(id, open)),
       ]);
       return { id, dev, ...made };
     });
@@ -165,7 +200,7 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
   const routes = {
     // The keychain calls this every few seconds while it is on the hotspot.
     'POST /api/sync': async (req) => {
-      const { id, d, error } = await auth(req, { create: true });
+      const { id, d, error } = await auth(req, { create: true, own: true });
       if (error) return error;
       const [b, open] = await Promise.all([req.json().catch(() => ({})), cache.get(pageKey(id))]);
       const w = b.w | 0, h = b.h | 0, isClip = (v) => typeof v === 'string' && /^[a-f0-9]{16}$/.test(v);
@@ -178,8 +213,8 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
         pick: isClip(b.pick) && Number.isInteger(b.rev) ? { id: b.pick, rev: b.rev } : was.pick ?? null,
         seen: now(),
       };
-      const lasting = (v) => JSON.stringify([v.key, v.screen, v.pick]);
-      const passing = (v) => JSON.stringify([v.playing, v.have]);
+      const lasting = (v) => JSON.stringify([v.key, v.screen]);
+      const passing = (v) => JSON.stringify([v.playing, v.have, v.pick]);   // it repeats its pick every time, so that needs no storage
       const stored = was.stored ?? 0;
       if (!stored || lasting(dev) !== lasting(was) || dev.seen - stored > SEEN_STORED) { dev.stored = dev.seen; await write(deviceKey(id), dev); }
       else if (passing(dev) !== passing(was) || dev.seen - was.seen > SEEN_CACHED) await announce(deviceKey(id), dev);
@@ -189,16 +224,50 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       const list = [...clips].sort((a, z) => rank(a) - rank(z)).map(({ id, size, crc }) => ({ id, size, crc }));
       return json({
         clip: list.find((c) => c.id === on) ?? null,   // for keychains that have not been updated yet
-        play: on, favorite, rev, clips: list, poll: open && now() - open < PAGE_OPEN ? 2 : 15,
+        play: on, favorite, rev, clips: list, order: clips.map((c) => c.id), poll: now() - opened(open) < PAGE_OPEN ? 2 : 15, hi: open?.hi,
       });
     },
 
-    // After a reset the keychain picks a new secret key, and the old code stops working everywhere.
+    // The keychain asks for four digits to show on its screen. Typing them into the page connects a phone.
+    'POST /api/code': async (req) => {
+      const { id, error } = await auth(req, { own: true });
+      if (error) return error;
+      const code = await revise(CODES, { live: [] }, (v) => {
+        v.live = v.live.filter((c) => c.until > now() && c.id !== id);
+        let code; do code = String(randomInt(10000)).padStart(4, '0'); while (v.live.some((c) => c.code === code));
+        v.live.push({ id, code, until: now() + CODE_LASTS, left: GUESSES });
+        return code;
+      });
+      return json({ code, secs: CODE_SHOWN });
+    },
+
+    // Anyone can ask this, so while no keychain shows a code it never gets as far as the storage. A code works once.
+    'POST /api/pair': async (req) => {
+      const code = String((await req.json().catch(() => null))?.code ?? '');
+      if (!/^[0-9]{4}$/.test(code)) return fail(400, 'The code has 4 digits.');
+      const heard = await cache.get(CODES);
+      if (heard && !heard.live?.some((c) => c.until > now())) return fail(404, NO_CODE);
+      const { id, left } = await revise(CODES, { live: [] }, (v) => {
+        v.live = v.live.filter((c) => c.until > now());
+        const hit = v.live.find((c) => c.code === code);
+        if (hit) v.live = v.live.filter((c) => c !== hit);
+        else { v.live.forEach((c) => c.left--); v.live = v.live.filter((c) => c.left > 0); }
+        return { id: hit?.id, left: Math.max(0, ...v.live.map((c) => c.left)) };
+      });
+      if (!id) return left ? fail(403, `That is not the code on your keychain. ${left} ${left === 1 ? 'try' : 'tries'} left.`) : fail(404, NO_CODE);
+      const key = randomBytes(16).toString('hex');
+      await revise(phonesKey(id), { phones: [] }, (v) => { v.phones = [{ key: sha(key), added: now() }, ...v.phones].slice(0, MAX_PHONES); });
+      await cache.set(pageKey(id), { at: now(), hi: now() }, 120);
+      return json({ key: `${id}.${key}` });
+    },
+
+    // After a reset the keychain picks a new secret key, and every phone has to connect again.
     'POST /api/key': async (req) => {
-      const { id, d, error } = await auth(req);
+      const { id, d, error } = await auth(req, { own: true });
       if (error) return error;
       const { key } = await req.json().catch(() => ({}));
       if (!/^[a-f0-9]{32}$/.test(key ?? '')) return fail(400, 'That is not a key.');
+      await revise(phonesKey(id), { phones: [] }, (v) => { v.phones = []; });
       await write(deviceKey(id), { ...d.dev, key: sha(key), playing: null, have: [], pick: null, seen: now(), stored: now() });
       return json({});
     },
@@ -207,7 +276,7 @@ export function createApp(store, { now = Date.now, allow = () => true, cache = m
       const { id, d, error } = await auth(req);
       if (error) return error;
       const open = await cache.get(pageKey(id));
-      if (!open || now() - open > PAGE_OPEN / 3) await cache.set(pageKey(id), now(), 120);   // tells the keychain to look more often
+      if (now() - opened(open) > PAGE_OPEN / 3) await here(id, open);   // tells the keychain to look more often
       return json(view(d));
     },
 

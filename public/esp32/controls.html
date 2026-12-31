@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<base href="/esp32/">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Keychain controls</title>
+<meta name="description" content="What the two switches on the keychain do.">
+<meta name="theme-color" content="#6c43e6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1c0d4a" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="controls">
+  <nav class="links"><a class="link" href="/esp32">← Back</a></nav>
+  <h1>Controls</h1>
+
+  <section class="win">
+    <h2 class="bar">Switch 1</h2>
+    <dl>
+      <div><dt>Tap</dt><dd>Previous clip</dd></div>
+      <div><dt>Hold</dt><dd>Power off<small>Press it again to turn on</small></dd></div>
+    </dl>
+  </section>
+
+  <section class="win sun">
+    <h2 class="bar">Switch 2</h2>
+    <dl>
+      <div><dt>Tap</dt><dd>Next clip</dd></div>
+      <div><dt>Hold</dt><dd>Show the 4-digit code<small>Hold again to add a hotspot</small></dd></div>
+    </dl>
+  </section>
+
+  <section class="win pink">
+    <h2 class="bar">Both</h2>
+    <dl>
+      <div><dt>Double tap</dt><dd>Favorite clip<small>On either switch. Again to go back</small></dd></div>
+      <div><dt>Hold both</dt><dd>Restart</dd></div>
+    </dl>
+  </section>
+
+  <p class="aside">Hold means 2 seconds.</p>
+  <button class="button" id="quit" hidden>Quit on this phone</button>
+</main>
+<script type="module">
+import { forgetEverything, sure } from './shared.js';
+const quit = document.getElementById('quit');
+quit.hidden = !localStorage.getItem('keychain');
+sure(quit, 'Tap again to quit', () => { forgetEverything(); location.href = '/esp32'; });
+</script>
+</body>
+</html>

@@ -8,6 +8,9 @@ export const PALETTES = [
   { name: 'Terminal', bg: '#03180b', ink: '#010a04', a: '#39ff6a', b: '#c8ffd6', c: '#128a3c' },
   { name: 'Ink', bg: '#000000', ink: '#000000', a: '#ffffff', b: '#a9a9a9', c: '#5c5c5c' },
   { name: 'Blush', bg: '#000000', ink: '#2b0b12', a: '#f2506e', b: '#f3e4bb', c: '#f58f88' },
+  { name: 'Peony', bg: '#0d0410', ink: '#2b0b20', a: '#ff6fb0', b: '#b9a5ef', c: '#fff0c9' },
+  { name: 'Lily', bg: '#03100b', ink: '#0a1d14', a: '#ffd3e2', b: '#9fd6b0', c: '#ff7fae' },
+  { name: 'Bow', bg: '#ffdcea', ink: '#7a1f46', a: '#ff5f9c', b: '#ffffff', c: '#ffb3cf' },
 ];
 const TAU = Math.PI * 2, S = 240, { sin, cos, floor, abs, max, min, hypot, atan2 } = Math;
 const MONO = 'ui-monospace, Menlo, Consolas, monospace';
@@ -82,22 +85,56 @@ function tulip(c, x, y, k, turn, open, q) {   // q: the colors from the tip of a
   line(c, q.deep, 1.3, () => { c.moveTo(1, open ? -4 : -12); c.quadraticCurveTo(-1, 6, 1, 20); });
   c.restore();
 }
+// A peony: rings of ruffled petals, each with a notch in its edge, closing in on a golden middle.
+function peony(c, x, y, k, turn, open, q) {
+  c.save(); c.translate(x, y); c.rotate(turn); c.scale(k, k * 0.95);
+  const rings = open ? [[28, 7, 17], [20, 6, 15], [12.5, 5, 11.5]] : [[25, 6, 18], [17, 5, 15], [9, 3, 12]];
+  rings.forEach(([far, n, w], j) => {
+    for (let i = 0; i < n; i++) {
+      c.save(); c.rotate((i / n) * TAU + j * 0.9); const y0 = -far, side = (s) => [s * w * 0.42, y0, s * w * 1.1, y0 + w * 0.1, s * w * 1.15, y0 + w * 1.25];
+      shape(c, fade(c, 0, y0, 0, y0 + w * 1.9, q.tip, q.light, q.main, q.deep), q.edge, 1.5, () => { c.moveTo(0, y0 + w * 1.9); let [a, b, d, e, f, g] = side(-1); c.bezierCurveTo(f, g, d, e, a, b); c.quadraticCurveTo(-w * 0.12, y0 - w * 0.06, 0, y0 + w * 0.26); [a, b, d, e, f, g] = side(1); c.quadraticCurveTo(w * 0.12, y0 - w * 0.06, a, b); c.bezierCurveTo(d, e, f, g, 0, y0 + w * 1.9); });
+      c.restore();
+    }
+  });
+  if (open) { shape(c, q.inside, '', 0, () => c.arc(0, 0, 5.5, 0, TAU)); for (let i = 0; i < 9; i++) shape(c, i % 2 ? '#ffd45e' : '#ffab2e', '', 0, () => c.arc(cos(i * 2.4) * sin(i + 1) * 4.5, sin(i * 2.4) * 4.5, 1.7, 0, TAU)); }
+  c.restore();
+}
+// A lily: six pointed petals with a stripe and freckles, and six long stamens. The closed ones are slim buds.
+function lily(c, x, y, k, turn, open, q) {
+  c.save(); c.translate(x, y); c.rotate(turn); c.scale(k, k);
+  const petal = (a, far, w) => {
+    c.save(); c.rotate(a); shape(c, fade(c, 0, 0, 0, -far, q.deep, q.light, q.tip, q.tip), q.edge, 2.4, () => { c.moveTo(0, 3); c.bezierCurveTo(-w, -far * 0.2, -w * 1.35, -far * 0.62, 0, -far); c.bezierCurveTo(w * 1.35, -far * 0.62, w, -far * 0.2, 0, 3); });
+    line(c, q.stripe, 3.6, () => { c.moveTo(0, -5); c.quadraticCurveTo(1, -far * 0.5, 0, -far * 0.82); });
+    for (const [u, v] of [[-3.6, 0.32], [3.8, 0.36], [-4.4, 0.47], [4.2, 0.52]]) shape(c, q.stripe, '', 0, () => c.arc(u, -far * v, 0.9, 0, TAU)); c.restore();
+  };
+  if (!open) { for (const s of [-1, 1, 0]) shape(c, fade(c, 0, -28, 0, 22, q.tip, q.light, q.deep), q.edge, 1.6, () => { c.moveTo(s * 2, 22); c.bezierCurveTo(s * 9 - 8, 12, s * 9 - 7, -14, s * 2, -28 + abs(s) * 4); c.bezierCurveTo(s * 9 + 7, -14, s * 9 + 8, 12, s * 2, 22); }); line(c, q.stripe, 2, () => { c.moveTo(0, 16); c.lineTo(0, -20); }); return c.restore(); }
+  for (let i = 0; i < 3; i++) petal(TAU / 6 + (i * TAU) / 3, 33, 9.5);
+  for (let i = 0; i < 3; i++) petal((i * TAU) / 3, 36, 12);
+  for (let i = 0; i < 6; i++) { const a = (i * TAU) / 6 + 0.35, u = sin(a) * 15, v = -cos(a) * 15; line(c, '#d8f0a0', 1.4, () => { c.moveTo(0, 0); c.quadraticCurveTo(u * 0.4, v * 0.7, u, v); }); shape(c, '#c4561a', '#4a1a05', 0.8, () => c.ellipse(u, v, 3.8, 1.9, a, 0, TAU)); }
+  c.restore();
+}
 const BUNCH = [[82, 46, 1.4, -0.2, 0], [127, 38, 1.45, 0.03, 1], [171, 50, 1.4, 0.26, 0], [54, 80, 1.3, -0.44, 1], [187, 84, 1.3, 0.46, 1], [100, 86, 1.5, -0.12, 1], [148, 88, 1.5, 0.16, 0]];
+const TULIPS = { draw: tulip, bunch: BUNCH, code: 'while(love){tulips.bloom();}' };
+const PEONIES = { draw: peony, flat: true, soft: true, code: 'while(love){peonies.bloom();}', bunch: [[122, 36, 1.12, 0.1, 0], [76, 50, 1.16, -0.3, 1], [172, 50, 1.18, 0.35, 1], [58, 88, 0.92, -0.4, 0], [190, 88, 0.9, 0.5, 0], [122, 86, 1.5, 0.15, 1]] };
+const LILIES = { draw: lily, flat: true, pale: true, code: 'while(love){lilies.bloom();}', bunch: [[112, 24, 1.15, -0.08, 0], [202, 62, 1.1, 0.6, 0], [40, 70, 1.05, -0.6, 0], [164, 54, 1.28, 0.3, 1], [78, 60, 1.28, -0.3, 1], [124, 98, 1.42, 0.05, 1]] };
 const BUDS = [[66, 44], [70, 50], [98, 22], [104, 17], [101, 70], [97, 76], [103, 80], [141, 20], [150, 62], [146, 67], [152, 72], [142, 74], [176, 40], [181, 36], [64, 40]];
-function flowers(s, t, p) {
+function flowers(s, t, p, kind) {
   const white = '#ffffff', black = '#000000', paper = (v) => (v < 0 ? mix(p.b, black, -v) : mix(p.b, white, v)), ribbon = (v) => (v < 0 ? mix(p.c, black, -v) : mix(p.c, white, v));
-  const q = { tip: mix(p.a, white, 0.75), light: mix(p.a, white, 0.35), main: p.a, deep: mix(p.a, black, 0.3), edge: mix(p.a, black, 0.82), inside: mix(p.a, black, 0.72), shine: mix(p.a, white, 0.66) };
+  const q = { tip: mix(p.a, white, 0.75), light: mix(p.a, white, 0.35), main: p.a, deep: mix(p.a, black, 0.3), edge: mix(p.a, black, 0.82), inside: mix(p.a, black, 0.72), shine: mix(p.a, white, 0.66), stripe: mix(p.c, p.a, 0.25) };
+  if (kind.soft) Object.assign(q, { tip: mix(p.a, white, 0.4), light: mix(p.a, black, 0.08), deep: mix(p.a, black, 0.55), edge: mix(p.a, black, 0.76) });
+  if (kind.pale) Object.assign(q, { tip: mix(p.a, black, 0.16), light: mix(p.c, p.a, 0.5), deep: mix(p.c, black, 0.3), edge: mix(p.c, black, 0.82), stripe: mix(p.c, black, 0.12) });
+  if (p.flat) for (const k in q) q[k] = p.a;   // only to tell petals from paper
   s.translate(120, 238); s.scale(0.96, 0.96); s.translate(-120, -239);
   // the sheet of paper behind
   shape(s, fade(s, 30, 30, 120, 150, paper(-0.18), paper(-0.25), paper(-0.55)), paper(-0.75), 1.6, () => { s.moveTo(40, 30); s.quadraticCurveTo(30, 34, 28, 50); s.lineTo(30, 82); s.lineTo(116, 160); s.lineTo(208, 62); s.lineTo(212, 28); s.closePath(); });
   // stems and leaves
   shape(s, '#0c2410', '', 0, () => { s.moveTo(58, 84); s.lineTo(116, 158); s.lineTo(182, 84); s.closePath(); });
-  for (const [x, y] of BUNCH) line(s, x % 4 ? '#3f8a3a' : '#2c6b2f', 3, () => { s.moveTo(x, y + 14); s.quadraticCurveTo((x + 116) / 2, y + 44, 116, 164); });
+  for (const [x, y] of kind.bunch) line(s, x % 4 ? '#3f8a3a' : '#2c6b2f', 3, () => { s.moveTo(x, y + 14); s.quadraticCurveTo((x + 116) / 2, y + 44, 116, 164); });
   for (const [x, y, w, g] of [[92, 104, -9, '#2f7a34'], [110, 100, 7, '#4f9c46'], [146, 106, 9, '#2f7a34'], [156, 98, 8, '#5aa94e'], [124, 110, -6, '#3b8a3c']]) shape(s, g, '#0a1d0c', 1.2, () => { s.moveTo(x, y); s.quadraticCurveTo((x + 116) / 2 + w, 128, 116, 164); s.quadraticCurveTo((x + 116) / 2 - w, 128, x, y); });
   const sway = (x, y, i) => wave(t, 1, x / 500 + i * 0.02) * (150 - y) * 0.016;
-  BUNCH.forEach(([x, y, k, turn, open], i) => {
+  kind.bunch.forEach(([x, y, k, turn, open], i) => {
     if (i === 3 || i === 5) for (const [j, [u, v]] of BUDS.entries()) if ((j < 8) === (i === 3)) shape(s, wave(t, 2, rand(j)) > 0.55 ? white : j % 3 ? '#f5e9a8' : q.tip, '#3a3512', 1, () => s.arc(u + sway(u, v, i), v, 2.5, 0, TAU));
-    tulip(s, x + sway(x, y, i), y, k, turn + wave(t, 1, x / 500 + i * 0.02) * 0.022, open, q);
+    kind.draw(s, x + sway(x, y, i), y, k, turn + wave(t, 1, x / 500 + i * 0.02) * 0.022, open, q);
   });
   // the paper in front, its folds, and the two lines along its edge
   const lip = (d) => { s.moveTo(28, 74 + d); s.bezierCurveTo(48, 100 + d, 78, 126 + d, 100, 140 + d); s.quadraticCurveTo(114, 148 + d, 128, 138 + d); s.bezierCurveTo(152, 118 + d, 188, 96 + d, 210, 50 + d); };
@@ -121,12 +158,11 @@ function flowers(s, t, p) {
 }
 
 // What each cell is made of, found once by painting the flowers in plain red, blue and purple: p petals, w paper, b ribbon, s stems.
-let stuff = null;
-const madeOf = () => (stuff ??= (() => { const d = look((s) => flowers(s, 0, { bg: '#000000', ink: '#000000', a: '#ff0000', b: '#0000ff', c: '#ff00ff' })); return Array.from({ length: COLS * ROWS }, (_, i) => { const [r, g, b] = d.subarray(i * 4); return g > r * 1.15 && g > b * 1.15 ? 's' : r > b * 1.7 ? 'p' : b > r * 1.7 ? 'w' : 'b'; }); })());
+const madeOf = (kind) => (kind.stuff ??= (() => { const d = look((s) => flowers(s, 0, { bg: '#000000', ink: '#000000', a: '#ff0000', b: '#0000ff', c: '#ff00ff', flat: kind.flat }, kind)); return Array.from({ length: COLS * ROWS }, (_, i) => { const [r, g, b] = d.subarray(i * 4); return g > r * 1.15 && g > b * 1.15 ? 's' : r > b * 1.7 ? 'p' : b > r * 1.7 ? 'w' : 'b'; }); })());
 // The flowers stand there, are wiped, and are typed again after "> bloom();". Petals keep falling the whole time.
-const CODE = 'while(love){tulips.bloom();}', SHADES = ':;+*%#@@', SAY = '> bloom();';
-function bouquet(c, t, p) {
-  const made = madeOf(), d = look((s) => flowers(s, t, p)), full = sheetCtx.getImageData(0, 0, S, S).data; page.data.fill(0);
+const SHADES = ':;+*%#@@', SAY = '> bloom();';
+const bouquet = (kind) => (c, t, p) => {
+  const CODE = kind.code, made = madeOf(kind), d = look((s) => flowers(s, t, p, kind)), full = sheetCtx.getImageData(0, 0, S, S).data; page.data.fill(0);
   const shown = t < 0.5 ? 2 : t < 0.58 ? 1 - (t - 0.5) / 0.08 : (t - 0.68) / 0.26, said = t < 0.5 ? 10 : t < 0.58 ? 0 : floor((t - 0.58) / 0.009);
   for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
     const i = y * COLS + x, [r, g, b, a] = d.subarray(i * 4), turn = (y + x / COLS) / ROWS + (rand(i) - 0.5) * 0.07; if (a < 110 || turn > shown) continue;
@@ -143,7 +179,7 @@ function bouquet(c, t, p) {
   [...SAY].forEach((ch, i) => { if (i < said) type(ch, 5 + i * 6, 228, () => (i ? pale : rgb(p.c))); });
   if (floor(t * 10) % 2 || (t > 0.56 && t < 0.7)) for (let v = 0; v < 8; v++) for (let u = 0; u < 5; u++) page.data.set([...pale, 255], ((227 + v) * S + 5 + min(10, max(0, said)) * 6 + u) * 4);
   fill(c, p.bg); sheetCtx.putImageData(page, 0, 0); c.drawImage(sheet, 0, 0);
-}
+};
 
 // A black cat in big square pixels, 40 x 40 of them. A firefly comes by, sits on its nose, and flies off again. Only the left
 // half of the cat is written down, the right half mirrors it. Its eyes take the first color.
@@ -178,6 +214,86 @@ function blackCat(c, t, p) {
   c.imageSmoothingEnabled = false; c.drawImage(block, 0, 0, S, S); c.imageSmoothingEnabled = true;
 }
 
+// A small dragon with golden horns that breathes hearts.
+function dragon(c, t, p) {
+  const hide = '#3b3950', dark = '#14121f', lit = '#5b5878', gold = '#ffc64a', plate = '#ffe3b0', bob = wave(t, 2) * 2, flap = wave(t, 4);
+  fill(c, p.bg); for (let i = 0; i < 22; i++) { const r = 1.2 + rand(i + 9) * 1.6 + wave(t, 1 + (i % 2), rand(i)) * 0.9; if (r > 0.4) shape(c, i % 3 ? '#ffffff' : p.b, '', 0, () => c.arc(rand(i) * 240, rand(i + 60) * 190, r, 0, TAU)); }
+  shape(c, mix(p.bg, '#000000', 0.45), '', 0, () => c.ellipse(120, 224, 82, 11, 0, 0, TAU));
+  const wag = wave(t, 2, 0.1) * 7, tail = () => { c.moveTo(146, 206); c.bezierCurveTo(196, 222, 222, 196, 204 + wag, 166); };
+  line(c, dark, 27, tail); line(c, hide, 18, tail); shape(c, gold, dark, 4, () => { const x = 204 + wag, y = 168; c.moveTo(x - 15, y); c.lineTo(x - 3 + wag * 0.4, y - 28); c.lineTo(x + 13, y - 2); c.quadraticCurveTo(x, y + 7, x - 15, y); });
+  for (const s of [-1, 1]) { c.save(); c.translate(120 + s * 32, 158 + bob); c.scale(s, 1); c.rotate(-0.12 + flap * 0.2);
+    shape(c, p.c, dark, 4.5, () => { c.moveTo(0, 8); c.quadraticCurveTo(18, -46, 62, -48); c.quadraticCurveTo(54, -32, 62, -18); c.quadraticCurveTo(46, -20, 42, -2); c.quadraticCurveTo(28, -8, 20, 12); c.closePath(); });
+    line(c, hide, 5, () => { c.moveTo(0, 6); c.quadraticCurveTo(18, -44, 60, -47); }); line(c, hide, 3, () => { c.moveTo(12, -12); c.lineTo(44, -6); }); c.restore(); }
+  shape(c, hide, dark, 5, () => c.ellipse(120, 180 + bob * 0.5, 41, 42 + bob * 0.5, 0, 0, TAU));
+  c.save(); c.beginPath(); c.ellipse(120, 186, 25, 33, 0, 0, TAU); c.fillStyle = plate; c.fill(); c.clip(); for (let y = 164; y < 222; y += 11) line(c, '#d9a765', 3, () => { c.moveTo(92, y); c.quadraticCurveTo(120, y + 8, 148, y); }); c.restore();
+  for (const s of [-1, 1]) { shape(c, hide, dark, 5, () => c.ellipse(120 + s * 29, 216, 19, 11, 0, 0, TAU)); for (const d of [-9, 0, 9]) shape(c, gold, '', 0, () => c.arc(120 + s * 29 + d, 221, 3, 0, TAU)); shape(c, lit, dark, 4, () => c.ellipse(120 + s * 27, 172 + bob, 8, 14, s * 0.6, 0, TAU)); }
+  const puff = t > 0.42 && t < 0.62 ? sin(((t - 0.42) / 0.2) * Math.PI) : 0;
+  c.save(); c.translate(120, 94 + bob * 1.6 - puff * 4); c.rotate(wave(t) * 0.05);
+  for (const s of [-1, 1]) { c.save(); c.scale(s, 1);
+    shape(c, gold, dark, 4.5, () => { c.moveTo(18, -34); c.bezierCurveTo(22, -66, 50, -74, 62, -56); c.bezierCurveTo(50, -60, 42, -48, 42, -24); c.closePath(); }); line(c, '#c98a1e', 2.4, () => { c.moveTo(27, -46); c.lineTo(41, -38); c.moveTo(34, -58); c.lineTo(46, -50); });
+    shape(c, p.c, dark, 4.5, () => { c.moveTo(50, -10); c.lineTo(78, -20 + flap * 3); c.lineTo(70, -4); c.lineTo(80, 8 + flap * 2); c.lineTo(50, 14); c.closePath(); }); c.restore(); }
+  for (const [x, y, r] of [[-13, -43, 8], [0, -47, 11], [13, -43, 8]]) shape(c, gold, dark, 3.5, () => { c.moveTo(x - r * 0.8, y + r); c.lineTo(x, y - r); c.lineTo(x + r * 0.8, y + r); c.closePath(); });
+  shape(c, hide, dark, 5, () => { c.moveTo(0, -42); c.bezierCurveTo(42, -42, 62, -18, 58, 8); c.bezierCurveTo(54, 36, 28, 44, 0, 44); c.bezierCurveTo(-28, 44, -54, 36, -58, 8); c.bezierCurveTo(-62, -18, -42, -42, 0, -42); });
+  shape(c, lit, '', 0, () => c.ellipse(0, 24, 31, 17, 0, 0, TAU));
+  const blink = (t > 0.2 && t < 0.24) || (t > 0.8 && t < 0.84) || puff > 0.55;
+  for (const s of [-1, 1]) { if (blink) { line(c, p.b, 5, () => c.arc(s * 29, -2, 12, puff ? Math.PI + 0.3 : 0.3, puff ? TAU - 0.3 : Math.PI - 0.3)); } else { shape(c, '#ffffff', dark, 3, () => c.ellipse(s * 29, -4, 16, 18, 0, 0, TAU)); shape(c, p.a, '', 0, () => c.ellipse(s * 27, -2, 12, 14, 0, 0, TAU)); shape(c, dark, '', 0, () => c.ellipse(s * 26, -1, 7, 10, 0, 0, TAU)); shape(c, '#ffffff', '', 0, () => c.arc(s * 26 - 4, -7, 4, 0, TAU)); }
+    shape(c, dark, '', 0, () => c.ellipse(s * 9, 15, 3, 2.2, 0, 0, TAU)); shape(c, '#ff7f9e88', '', 0, () => c.ellipse(s * 45, 18, 8, 5, 0, 0, TAU)); }
+  if (puff > 0.15) shape(c, '#7c1f3c', dark, 3, () => c.ellipse(0, 28, 9 * puff, 9 * puff, 0, 0, TAU)); else { line(c, dark, 3.5, () => c.arc(0, 20, 13, 0.4, Math.PI - 0.4)); shape(c, '#ffffff', '', 0, () => { c.moveTo(5, 32); c.lineTo(12, 29); c.lineTo(10, 38); c.closePath(); }); }
+  c.restore();
+  for (let i = 0; i < 3; i++) { const u = (t - 0.46 - i * 0.09) / 0.36; if (u <= 0 || u >= 1) continue; const z = (i === 1 ? 4.4 : 3) * sin(min(1, u * 2.2) * Math.PI / 2) * (u > 0.75 ? (1 - u) * 4 : 1); sprite(c, HEART, { a: [p.a, '#ff3f6e', p.b][i], w: '#ffffff' }, 120 + (i - 1) * u * 66 + wave(u, 1) * 5 - z * 5.5, 118 - u * 104 - z * 5, max(1, z)); }
+}
+
+// A satin bow, and what it says.
+const SCRIPT = "'Snell Roundhand', 'Savoye LET', 'Dancing Script', 'Segoe Script', 'Apple Chancery', cursive";
+function girl(c, t, p) {
+  checker(c, p.bg, mix(p.bg, p.b, 0.55), 20, 0, 0);
+  for (let i = 0; i < 9; i++) { const u = (rand(i + 2) + t) % 1, z = 1 + (i % 2), x = (i % 2 ? 196 : 8) + rand(i + 20) * 30; c.globalAlpha = sin(u * Math.PI); sprite(c, HEART, { a: i % 3 ? p.c : p.a, w: '#ffffff' }, x + wave(u, 1) * 4, 240 - u * 260, z); } c.globalAlpha = 1;
+  const edge = mix(p.a, '#000000', 0.55), deep = mix(p.a, '#000000', 0.25), lit = mix(p.a, '#ffffff', 0.45), sway = wave(t) * 5, puff = 1 + wave(t, 2) * 0.02;
+  for (const s of [-1, 1]) shape(c, fade(c, 0, 84, 0, 150, deep, p.a, lit), edge, 4, () => { c.moveTo(120 + s * 4, 82); c.bezierCurveTo(120 + s * 20, 110, 120 + s * 30, 122, 120 + s * 46 + sway, 150); c.lineTo(120 + s * 27 + sway, 144); c.lineTo(120 + s * 16 + sway, 156); c.bezierCurveTo(120 + s * 12, 126, 120 - s * 2, 108, 120 - s * 4, 86); c.closePath(); });
+  c.save(); c.translate(120, 74); c.rotate(wave(t) * 0.025); c.scale(puff, 2 - puff);
+  for (const s of [-1, 1]) { c.save(); c.scale(s, 1);
+    shape(c, fade(c, 0, 0, 88, 0, deep, p.a, lit, p.a), edge, 4.5, () => { c.moveTo(4, -7); c.bezierCurveTo(26, -50, 76, -60, 88, -38); c.bezierCurveTo(94, -14, 94, 16, 86, 34); c.bezierCurveTo(72, 52, 28, 38, 4, 9); c.closePath(); });
+    shape(c, mix(p.a, '#000000', 0.42), '', 0, () => { c.moveTo(18, -4); c.bezierCurveTo(36, -26, 66, -34, 76, -22); c.bezierCurveTo(70, -8, 42, -2, 18, 2); c.closePath(); });
+    for (const [x, y, u, v] of [[14, 8, 58, 26], [14, 3, 70, 10], [14, -12, 50, -40]]) line(c, deep, 2.4, () => { c.moveTo(x, y); c.quadraticCurveTo((x + u) / 2, (y + v) / 2 - 6, u, v); });
+    line(c, '#ffffffcc', 3.4, () => { c.moveTo(34, -38); c.quadraticCurveTo(58, -50, 76, -40); }); c.restore(); }
+  shape(c, fade(c, 0, -16, 0, 18, lit, p.a, deep), edge, 4.5, () => c.roundRect(-15, -17, 30, 35, 11)); line(c, deep, 2.2, () => { c.moveTo(-5, -9); c.lineTo(-4, 11); c.moveTo(5, -10); c.lineTo(5, 10); }); c.restore();
+  c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+  [['i am just', 178, 40], ['a girl', 214, 46]].forEach(([w, y, size], i) => { c.font = `700 ${size}px ${SCRIPT}`; const at = y + wave(t, 1, i * 0.2) * 2; c.strokeStyle = p.b; c.lineWidth = 9; c.strokeText(w, 120, at); c.fillStyle = p.ink; c.fillText(w, 120, at); });
+}
+
+// One thing to do. Then another window, and another.
+const THOUGHTS = [['new idea!!', 0.17, 92, 30, 'a'], ['snack?', 0.24, 8, 148, 'b'], ['learn the harp', 0.3, 66, 176, 'c'], ['ooh, shiny', 0.36, 6, 70, 'b'], ['why am i here', 0.41, 76, 112, 'a'], ['reply later', 0.45, 20, 196, 'b'], ['37 tabs open', 0.49, 40, 48, 'c'], ['drink water', 0.53, 92, 146, 'a'], ['wait, what', 0.57, 34, 98, 'b']];
+function adhd(c, t, p) {
+  checker(c, p.bg, mix(p.bg, '#000000', 0.18), 24);
+  const pane = (x, y, w, h, title, color, grow = 1) => { c.save(); c.translate(x + w / 2, y + h / 2); c.scale(grow, grow); c.translate(-w / 2, -h / 2); c.fillStyle = p.ink; c.fillRect(5, 5, w, h); c.fillStyle = '#ffffff'; c.fillRect(0, 0, w, h); c.fillStyle = color; c.fillRect(0, 0, w, 15); c.strokeStyle = p.ink; c.lineWidth = 3; c.strokeRect(0, 0, w, h); c.beginPath(); c.moveTo(0, 15); c.lineTo(w, 15); c.stroke(); words(c, title, 6, 8, 10, p.ink, 'left'); words(c, 'x', w - 8, 7, 12, p.ink); c.restore(); };
+  const gone = t > 0.74, shake = t > 0.52 && t < 0.68 ? wave(t, 30) * 2.5 : 0, done = gone ? 0 : min(0.12, t * 0.8); c.save(); c.translate(shake, 0);
+  pane(22, 74, 196, 88, 'focus.exe', p.a); words(c, gone ? (t < 0.94 ? '...what was i' : 'do 1 thing') : 'do 1 thing', 120, 108, 21, p.ink); if (gone && t < 0.94) words(c, 'doing?', 120, 132, 21, p.ink);
+  else { c.strokeStyle = p.ink; c.lineWidth = 3; c.strokeRect(40, 130, 130, 16); c.fillStyle = p.b === '#ffffff' ? p.a : p.b; c.fillRect(42, 132, 126 * done, 12); words(c, `${floor(done * 100)}%`, 178, 139, 15, p.ink, 'left'); }
+  THOUGHTS.forEach(([w, at, x, y, color], i) => { const shut = 0.69 + (THOUGHTS.length - i) * 0.005, u = (t - at) / 0.02; if (u < 0 || t > shut) return; const wide = w.length * 10 + 22; pane(x, y, wide, 42, '', p[color], min(1, 0.6 + u * 0.4) + (u > 1 && u < 2.4 ? 0.05 : 0)); words(c, w, x + wide / 2, y + 29, 16, p.ink); });
+  c.restore();
+  const u = (t - 0.3) / 0.42; if (u > 0 && u < 1) { const x = -24 + u * 290, y = 92 + sin(u * 11) * 46, f = 0.35 + abs(sin(t * 110)) * 0.75; for (const s of [-1, 1]) { shape(c, '#ff8a1f', '#2a0d00', 2.5, () => c.ellipse(x + s * 11 * f, y - 7, 11 * f, 13, s * 0.5, 0, TAU)); shape(c, '#ffd23f', '#2a0d00', 2.5, () => c.ellipse(x + s * 8 * f, y + 9, 8 * f, 8, 0, 0, TAU)); } line(c, '#2a0d00', 4, () => { c.moveTo(x, y - 11); c.lineTo(x, y + 13); }); }
+}
+
+// A sticker for trouble makers: words going round, and a wink in the middle.
+function menace(c, t, p) {
+  const dark = '#0e0c10', hot = p.a, say = 'CERTIFIED MENACE * '.repeat(2); fill(c, dark);
+  c.save(); c.translate(120, 120); const teeth = 28;
+  shape(c, hot, '', 0, () => { for (let i = 0; i <= teeth * 2; i++) { const a = (i / teeth / 2) * TAU + t * TAU / teeth * 2, r = i % 2 ? 110 : 118; c.lineTo(cos(a) * r, sin(a) * r); } c.closePath(); });
+  c.strokeStyle = dark; c.lineWidth = 3; c.beginPath(); c.arc(0, 0, 104, 0, TAU); c.stroke(); shape(c, dark, '', 0, () => c.arc(0, 0, 74, 0, TAU));
+  [...say].forEach((ch, i) => { c.save(); c.rotate((i / say.length + t / 2) * TAU); words(c, ch === '*' ? '★' : ch, 0, -89, 19, dark); c.restore(); });
+  const tilt = wave(t, 2) * 0.1, wink = t > 0.3 && t < 0.72; c.rotate(tilt);
+  for (const s of [-1, 1]) { shape(c, hot, '', 0, () => { c.moveTo(s * 20, -34); c.quadraticCurveTo(s * 28, -60, s * 46, -62); c.quadraticCurveTo(s * 50, -40, s * 42, -20); c.closePath(); }); line(c, '#ffffff', 6, () => { c.moveTo(s * 38, -25 - (s > 0 && !wink ? 5 : 0)); c.lineTo(s * 14, -17); }); }
+  shape(c, '#ffffff', '', 0, () => c.ellipse(-24, 0, 9, 12, 0, 0, TAU)); shape(c, dark, '', 0, () => c.arc(-21, 2, 5, 0, TAU));
+  if (wink) line(c, '#ffffff', 6, () => c.arc(24, 5, 11, Math.PI + 0.35, TAU - 0.35)); else { shape(c, '#ffffff', '', 0, () => c.ellipse(24, 0, 9, 12, 0, 0, TAU)); shape(c, dark, '', 0, () => c.arc(27, 2, 5, 0, TAU)); }
+  line(c, hot, 7, () => { c.moveTo(-26, 26); c.quadraticCurveTo(4, 50, 32, 20); }); shape(c, '#ffffff', '', 0, () => { c.moveTo(12, 37); c.lineTo(22, 32); c.lineTo(20, 46); c.closePath(); });
+  c.restore();
+}
+
+// Pictures from a file. They have to arrive before they can be painted.
+const photo = (file) => Object.assign(new Image(), { src: new URL(`pics/${file}`, import.meta.url).href });
+const picture = (c, pic, k = 1, x = 0, y = 0) => { if (pic.naturalWidth) { c.imageSmoothingQuality = 'high'; c.drawImage(pic, 120 - 120 * k + x, 120 - 120 * k + y, S * k, S * k); } };
+const SCREAM = photo('scream.jpg'), RIDE = photo('ride.jpg');
+
 const HEART = ['..aa...aa..', '.aaaa.aaaa.', 'awwaaaaaaaa', 'awaaaaaaaaa', 'aaaaaaaaaaa', '.aaaaaaaaa.', '..aaaaaaa..', '...aaaaa...', '....aaa....', '.....a.....'];
 const CAT = ['a..........a', 'aa........aa', 'apa......apa', 'aaaaaaaaaaaa', 'aaaaaaaaaaaa', 'aaeaaaaaaeaa', 'aaeaaaaaaeaa', 'aaaaaaaaaaaa', 'aoaaannaaaoa', 'aaaanaanaaaa', '.aaaaaaaaaa.', '..aaaaaaaa..'];
 const GHOST = ['....aaaa....', '..aaaaaaaa..', '.aaaaaaaaaa.', '.aaeeaaeeaa.', 'aaaeeaaeeaaa', 'aaaeeaaeeaaa', 'aaaaaaaaaaaa', 'aaoaammaaoaa', 'aaaaammaaaaa', 'aaaaaaaaaaaa', 'aaaaaaaaaaaa'];
@@ -185,7 +301,7 @@ const FEET = [['aa.aaa.aaa.a', 'a...a...a...'], ['aaa.aaa.aaaa', '.a...a...a..']
 const DUCK = ['....yyy.....', '...yyyyy....', '...yeyyyoo..', '...yyyyyoo..', '....yyy.....', 'y..yyyyyyy..', 'yyyyyywwyyy.', 'yyyyywwwyyy.', '.yyyyyyyyy..', '..yyyyyyy...'];
 const BUG = ['.a......a.', '..a.aa.a..', '...eaae...', 'a.bbaabb.a', '.abwaabba.', '..bbaabb..', 'aabbaawbaa', '..bbaabb..', '.a.baab.a.', 'a...bb...a'];
 
-export const GROUPS = ['all', 'cute', 'flowers', 'code', 'trippy', 'signs'];
+export const GROUPS = ['all', 'cute', 'flowers', 'funny', 'code', 'trippy', 'signs'];
 export const READY = [
   { id: 'guy', name: 'Pink guy', group: 'cute', secs: 4.4, pal: 0, draw(c, t, p) {   // the one who lives on the keychain while it has no clips
     fill(c, p.bg); const line = rgb(p.bg).reduce((a, v) => a + v) < 230 ? p.a : p.ink, look = [0, 0, 1, 1, 0, -1, -1, 0][floor(t * 8) % 8] * 10, blink = t > 0.5 && t < 0.535;
@@ -201,6 +317,8 @@ export const READY = [
     if (blink) { c.fillStyle = '#fff'; c.fillRect(64, 120 + bob, 14, 4); c.fillRect(162, 120 + bob, 14, 4); }
     if (t > 0.55 && t < 0.92) popped(c, 'meow', 176, 26, 30, '#ffffff', p.ink, 3); } },
   { id: 'blackcat', name: 'Black cat', group: 'cute', secs: 5, fps: 12, pal: 3, draw: blackCat },
+  { id: 'dragon', name: 'Baby dragon', group: 'cute', secs: 4, fps: 15, pal: 3, draw: dragon },
+  { id: 'girl', name: 'Just a girl', group: 'cute', secs: 3, fps: 15, pal: 9, draw: girl },
   { id: 'ghost', name: 'Ghost', group: 'cute', secs: 1.6, pal: 1, draw(c, t, p) {
     fill(c, p.bg); for (let i = 0; i < 26; i++) { c.fillStyle = [p.a, p.b, p.c][i % 3]; const on = (i + floor(t * 4)) % 4; if (on) c.fillRect(floor(rand(i) * 58) * 4, floor(rand(i + 50) * 58) * 4, on === 1 ? 8 : 4, on === 1 ? 8 : 4); }
     const y = 30 + wave(t) * 10, m = { a: '#ffffff', e: p.ink, o: '#ff8ad1', m: p.ink }; sprite(c, [...GHOST, ...FEET[floor(t * 6) % 2]], m, 36, y, 14); } },
@@ -217,11 +335,20 @@ export const READY = [
     fill(c, p.bg); const y = 44 + floor(wave(t, 2) * 2) * 4; sprite(c, DUCK, { y: '#ffd800', e: '#111', o: '#ff7a1a', w: '#ffb800' }, 38 + floor(wave(t) * 3) * 4, y, 14);
     for (let r = 0; r < 3; r++) { c.fillStyle = [p.a, p.c, p.ink][r]; for (let x = 0; x < 62; x++) { const top = 172 + r * 22 + floor(sin(TAU * (x / 30 + t * (r % 2 ? 1 : -1) + r * 0.3)) * 2) * 4; c.fillRect(x * 4, top, 4, S - top); } } } },
 
-  { id: 'bouquet', name: 'Tulip bouquet', group: 'flowers', secs: 6, fps: 12, pal: 6, draw: bouquet },
+  { id: 'bouquet', name: 'Tulip bouquet', group: 'flowers', secs: 6, fps: 12, pal: 6, draw: bouquet(TULIPS) },
+  { id: 'peonies', name: 'Peony bouquet', group: 'flowers', secs: 6, fps: 12, pal: 7, draw: bouquet(PEONIES) },
+  { id: 'lilies', name: 'Lily bouquet', group: 'flowers', secs: 6, fps: 12, pal: 8, draw: bouquet(LILIES) },
   { id: 'daisy', name: 'Daisy', group: 'flowers', secs: 3, pal: 3, draw(c, t, p) {
     fill(c, p.bg); for (let r = 200; r > 0; r -= 40) { c.fillStyle = (r / 40) % 2 ? p.c : p.bg; c.beginPath(); c.arc(120, 120, r + ((t * 80) % 80) - 40, 0, TAU); if (r + ((t * 80) % 80) > 40) c.fill(); }
     c.save(); c.translate(120, 120); c.rotate(t * TAU / 8); for (let i = 0; i < 8; i++) { c.rotate(TAU / 8); c.fillStyle = '#fff'; c.strokeStyle = p.ink; c.lineWidth = 5; c.beginPath(); c.ellipse(0, -62, 27, 40, 0, 0, TAU); c.fill(); c.stroke(); } c.restore();
     c.fillStyle = p.b; c.strokeStyle = p.ink; c.lineWidth = 5; c.beginPath(); c.arc(120, 120, 42, 0, TAU); c.fill(); c.stroke(); c.fillStyle = p.ink; c.beginPath(); c.ellipse(106, 110, 5, 9, 0, 0, TAU); c.ellipse(134, 110, 5, 9, 0, 0, TAU); c.fill(); c.beginPath(); c.arc(120, 120, 21, 0.4, Math.PI - 0.4); c.stroke(); } },
+
+  { id: 'scream', name: 'Big scream', group: 'funny', secs: 2, fps: 15, pal: 0, pic: SCREAM, draw(c, t) {
+    fill(c, '#ffffff'); const u = t > 0.35 && t < 0.9 ? sin(((t - 0.35) / 0.55) * Math.PI) : 0, n = floor(t * 30); picture(c, SCREAM, 1.02 + u * 0.16, (rand(n) - 0.5) * 9 * u, (rand(n + 50) - 0.5) * 9 * u - u * 2); } },
+  { id: 'ride', name: 'Unicorn ride', group: 'funny', secs: 2, fps: 15, pal: 0, pic: RIDE, draw(c, t) {
+    fill(c, '#000000'); picture(c, RIDE, 1.06, wave(t) * 4, -abs(wave(t, 1)) * 6 + 3); } },
+  { id: 'adhd', name: 'ADHD mode', group: 'funny', secs: 7, fps: 15, pal: 0, draw: adhd },
+  { id: 'menace', name: 'Menace', group: 'funny', secs: 4, fps: 15, pal: 3, draw: menace },
 
   { id: 'rain', name: 'Code rain', group: 'code', secs: 2.4, pal: 4, draw(c, t, p) {
     fill(c, p.bg); const set = [...'01{}<>/;=+*#$&アカサタナ']; for (let x = 0; x < 15; x++) { const turns = 1 + floor(rand(x) * 2), head = ((t * turns + rand(x + 9)) % 1) * 26; for (let k = 0; k < 11; k++) { const y = floor(head) - k; if (y < 0 || y > 14) continue; c.globalAlpha = k ? 1 - k / 11 : 1; words(c, set[floor(rand(x * 31 + y * 7) * set.length)], x * 16 + 8, y * 16 + 9, 16, k ? p.a : p.b); } } c.globalAlpha = 1; } },

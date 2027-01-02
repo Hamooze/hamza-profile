@@ -1,5 +1,5 @@
 import { openMedia, makeClip, paint, readClip } from './media.js?v=7';
-import { GROUPS, PALETTES, READY, makeReady, paintReady } from './ready.js?v=6';   // browsers keep files for hours, so raise v (and app.js in index.html) when the art changes
+import { GROUPS, PALETTES, READY, makeReady, paintReady } from './ready.js?v=7';   // browsers keep files for hours, so raise v (and app.js in index.html) when the art changes
 import { BACKS, FONTS, INKS, MOVES, makeText } from './text.js';
 import { Drawing, PENS, STAMPS, TOOLS } from './draw.js';
 import { forgetEverything, sure } from './shared.js';
@@ -249,7 +249,7 @@ function shop(group) {
     const el = make('canvas', { width: 120, height: 120 }), b = make('button', { type: 'button' }, el, make('span', { textContent: r.name }));
     b.setAttribute('aria-pressed', r === item);
     b.onclick = () => { if (item !== r) palette = PALETTES[r.pal]; item = r; stalls.forEach((s) => s.b.setAttribute('aria-pressed', s.b === b)); colors(); showReady(); scrollTo({ top: 0, behavior: calm ? 'auto' : 'smooth' }); };
-    inView.observe(el); paintReady(el.getContext('2d'), r, 0.3, PALETTES[r.pal]);
+    inView.observe(el); const first = () => paintReady(el.getContext('2d'), r, 0.3, PALETTES[r.pal]); first(); r.pic?.decode().then(first, () => {});
     return { r, el, b };
   });
   $('shop').replaceChildren(...stalls.map((s) => make('li', {}, s.b)));
@@ -266,6 +266,7 @@ function colors() {
   chips($('palettes'), PALETTES, (b, p) => { b.classList.add('swatch'); b.setAttribute('aria-label', p.name); b.append(make('i', { style: `background:linear-gradient(90deg,${p.bg} 0 34%,${p.a} 34% 67%,${p.b} 67%)` })); }, (p) => { palette = p; showReady(); }, PALETTES.indexOf(palette));
 }
 function showReady() {
+  const r = item; if (r.pic && !r.pic.complete) return r.pic.decode().then(() => { if (item === r) showReady(); }, () => say('That picture did not load. Try again.'));
   media = { kind: 'art', name: item.name, frames: makeReady(item, palette, screen) };
   say(item.name); render(); show(media.frames);
 }
